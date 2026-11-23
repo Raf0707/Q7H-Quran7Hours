@@ -51,22 +51,38 @@ internal fun Q7HSmartMarkerSettings(prefs: UserPreferences) {
         }
         HorizontalDivider()
         Text("Выделение и воспроизведение аятов", style = MaterialTheme.typography.titleMedium)
-        Text("Однократное касание всегда показывает или скрывает основную панель Мусхафа. " +
-            "Для двух остальных действий выберите одно из двух расположений.",
+        Text("Одинарное касание показывает или скрывает панель навигации. " +
+            "Двойное касание выполняется сразу после второго отпускания пальца. " +
+            "Если быстро коснуться третий раз, приложение переключится на тройное действие. " +
+            "На уже выделенном аяте палитра откроется без удаления выделения.",
             style = MaterialTheme.typography.bodySmall)
-        val swapped=prefs.readerSwapAyahGestures
-        Column(verticalArrangement=Arrangement.spacedBy(6.dp)) {
-            FilterChip(selected=!swapped,
-                onClick={prefs.readerSwapAyahGestures=false},
-                label={Text("Двойное — выделить / снять · Долгое — воспроизвести")})
-            FilterChip(selected=swapped,
-                onClick={prefs.readerSwapAyahGestures=true},
-                label={Text("Двойное — воспроизвести · Долгое — выделить / снять")})
+        val gestureActions = listOf("toggle" to "Выделить / снять", "play" to "Воспроизвести", "palette" to "Палитра аята")
+        listOf("Двойное касание", "Тройное касание", "Долгое нажатие").forEachIndexed { index, title ->
+            Text(title, style=MaterialTheme.typography.labelLarge)
+            val selected = when(index) {
+                0 -> prefs.readerDoubleAction
+                1 -> prefs.readerTripleAction
+                else -> prefs.readerLongAction
+            }
+            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                gestureActions.forEach { (key, label) ->
+                    FilterChip(selected=selected==key, onClick={
+                        when(index) {
+                            0 -> prefs.readerDoubleAction=key
+                            1 -> prefs.readerTripleAction=key
+                            else -> prefs.readerLongAction=key
+                        }
+                    },label={Text(label)})
+                }
+            }
         }
-        Text("Повторный жест по уже выделенному аяту снимает только его умное выделение. " +
-            "Плеер Мусхафа использует тех же чтецов и режимы, что и Тафсир.",
+        Text("Для двойного касания ожидания третьего больше нет: оно выполняется сразу. " +
+            "Быстрое третье касание заменяет действие двойного. Долгое удержание — отдельный жест.",
             style=MaterialTheme.typography.bodySmall,
             color=MaterialTheme.colorScheme.onSurfaceVariant)
+        HorizontalDivider()
+        Q7HSmartDefaultColorPicker(prefs)
         HorizontalDivider()
         Text("Подсветка воспроизводимого аята", style=MaterialTheme.typography.titleMedium)
         Text("Если у аята уже есть сохранённое цветное выделение, выберите, как " +
@@ -278,4 +294,44 @@ private fun Q7HPlaybackRgbDialog(initial: Long, onDismiss: () -> Unit,
             Text("Применить")
         } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } })
+}
+
+/** First-row tajweed swatches, user colors and custom RGB for a NEW selection. */
+@Composable
+private fun Q7HSmartDefaultColorPicker(prefs: UserPreferences) {
+    val context = LocalContext.current
+    val db = remember(context.applicationContext) { LearningDatabase(context.applicationContext) }
+    val palette by produceState<List<InkPaletteColor>>(emptyList(), db) {
+        value = withContext(Dispatchers.IO) { db.inkColors() }
+    }
+    // Reading revision gives Compose an observable dependency after SharedPreferences edits.
+    val revision = prefs.inkSmartSettingsRevision
+    val selected = prefs.inkSmartDefaultColor
+    var showRgb by remember { mutableStateOf(false) }
+    val colors = (palette.filter { it.tajweed }.sortedBy { it.sortOrder }
+        .map { it.argb to it.purpose.ifBlank { "Таджвид" } } +
+        listOf(0xFF999999L to "Серый", 0xFF202020L to "Чёрный",
+            0xFFFFFFFFL to "Белый", 0xFFD8C5A6L to "Бежевый") +
+        palette.filter { it.custom }.sortedBy { it.sortOrder }
+            .map { it.argb to it.purpose.ifBlank { "Свой цвет" } } +
+        listOf(prefs.inkSmartCustomColor to "Последний RGB"))
+        .distinctBy { it.first }
+    Text("Цвет нового выделения аята", style = MaterialTheme.typography.titleSmall)
+    Text("Начальный цвет при двойном нажатии · #%06X".format(selected and 0xFFFFFFL),
+        style = MaterialTheme.typography.bodySmall)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        colors.forEach { (argb, name) ->
+            Q7HPlaybackSwatch(argb, name, selected) { prefs.inkSmartDefaultColor = argb }
+        }
+        IconButton(onClick = { showRgb = true }) {
+            Icon(Icons.Default.AddCircleOutline, "Создать цвет RGB для выделения")
+        }
+    }
+    if (showRgb) Q7HPlaybackRgbDialog(selected, { showRgb = false }) { color ->
+        prefs.inkSmartCustomColor = color
+        prefs.inkSmartDefaultColor = color
+        showRgb = false
+    }
 }

@@ -16,6 +16,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import raf.console.quran7hours.data.Q7HBackupManager
 import raf.console.quran7hours.data.Q7HBackupSchedule
+import raf.console.quran7hours.data.Q7HReserveCopy
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -57,19 +58,24 @@ internal fun Q7HBackupSettings() {
         style=MaterialTheme.typography.bodySmall)
     Row(Modifier.fillMaxWidth(), verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("Автоматическое резервное копирование", style=MaterialTheme.typography.titleMedium)
-            Text("Копии сохраняются локально в Загрузки/Quran7Hours; Интернет не нужен.",
+            Text("Дополнительное копирование по расписанию", style=MaterialTheme.typography.titleMedium)
+            Text("Изменения данных сохраняются всегда; расписание позволяет обновлять копию дополнительно. Интернет не нужен.",
                 style=MaterialTheme.typography.bodySmall)
         }
         Switch(checked=autoEnabled, onCheckedChange={ checked ->
             try {
                 Q7HBackupSchedule.setEnabled(context,checked)
                 autoEnabled=checked
-                message=if(checked) "Автокопирование включено; первая копия запланирована" else "Автокопирование отключено"
+                message=if(checked) "Дополнительное копирование включено" else "Дополнительное копирование отключено. Сохранение при изменениях активно."
             } catch(e:Exception) { message="Не удалось обновить расписание: ${e.localizedMessage}" }
         })
     }
-    Text("Интервал создания копии", style=MaterialTheme.typography.labelLarge)
+    Text("Основная резервная копия: ${Q7HReserveCopy.publicPath()}",
+        style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.primary)
+    Text("После изменения данных Q7H автоматически обновляет reserve_copy.json. " +
+        "При обычной замене сохраняется reserve_copy.previous.json; при обновлении после переустановки — версия с датой.",
+        style=MaterialTheme.typography.bodySmall)
+    Text("Интервал дополнительного резервирования", style=MaterialTheme.typography.labelLarge)
     var intervalMenu by remember { mutableStateOf(false) }
     ExposedDropdownMenuBox(expanded=intervalMenu,onExpandedChange={ intervalMenu=it }) {
         OutlinedTextField(
@@ -90,17 +96,6 @@ internal fun Q7HBackupSettings() {
             }
         }
     }
-    Row(Modifier.fillMaxWidth(), verticalAlignment=androidx.compose.ui.Alignment.CenterVertically) {
-        Text("Хранить последние автокопии",Modifier.weight(1f),
-            style=MaterialTheme.typography.bodyMedium)
-        IconButton(onClick={
-            if(retention>1) {retention--;Q7HBackupSchedule.setKeepCount(context,retention)}
-        },enabled=retention>1){Text("−",style=MaterialTheme.typography.titleLarge)}
-        Text("$retention",style=MaterialTheme.typography.titleMedium)
-        IconButton(onClick={
-            if(retention<20) {retention++;Q7HBackupSchedule.setKeepCount(context,retention)}
-        },enabled=retention<20){Text("+",style=MaterialTheme.typography.titleLarge)}
-    }
     if (lastSuccess > 0) {
         val date=remember(lastSuccess) { java.text.SimpleDateFormat("dd.MM.yyyy HH:mm",java.util.Locale.getDefault())
             .format(java.util.Date(lastSuccess)) }
@@ -108,9 +103,9 @@ internal fun Q7HBackupSettings() {
     } else Text("Автоматических копий пока нет",style=MaterialTheme.typography.bodySmall)
     if(lastFailure.isNotBlank()) Text("Последняя ошибка: $lastFailure",
         color=MaterialTheme.colorScheme.error,style=MaterialTheme.typography.bodySmall)
-    Text("Android может отложить фоновую задачу при экономии батареи. " +
-        "На Android 8–9 копии хранятся в папке документов самого приложения; " +
-        "перед удалением приложения перенесите их вручную.",style=MaterialTheme.typography.bodySmall)
+    Text("Android может отложить резервирование при экономии батареи. " +
+        "На Android 8–9 для записи в общие Загрузки требуется разрешение на хранение файлов.",
+        style=MaterialTheme.typography.bodySmall)
     HorizontalDivider()
     Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(8.dp)) {
         OutlinedButton(enabled=!busy,onClick={
@@ -118,7 +113,9 @@ internal fun Q7HBackupSettings() {
             scope.launch {
                 try {
                     val uri=withContext(Dispatchers.IO){Q7HBackupManager.export(context)}
-                    message="Копия сохранена в Загрузки/Quran7Hours"
+                    message=if(android.os.Build.VERSION.SDK_INT>=29)
+                        "Копия сохранена в ${Q7HReserveCopy.publicPath()}" else
+                        "Копия создана. Сохраните её через открывшееся меню отправки."
                     Q7HBackupManager.share(context,uri)
                 } catch(e:Exception){message="Ошибка экспорта: ${e.localizedMessage}"}
                 finally {busy=false}
@@ -126,7 +123,7 @@ internal fun Q7HBackupSettings() {
         },modifier=Modifier.weight(1f)) {
             Icon(Icons.Default.Upload,null);Spacer(Modifier.width(4.dp));Text("Экспорт")
         }
-        OutlinedButton(enabled=!busy,onClick={importer.launch(arrayOf("application/zip","application/octet-stream","*/*"))},
+        OutlinedButton(enabled=!busy,onClick={importer.launch(arrayOf("application/json","application/zip","*/*"))},
             modifier=Modifier.weight(1f)) {
             Icon(Icons.Default.Download,null);Spacer(Modifier.width(4.dp));Text("Импорт")
         }
@@ -135,7 +132,7 @@ internal fun Q7HBackupSettings() {
     if(message.isNotBlank()) Text(message,style=MaterialTheme.typography.bodySmall)
     if(confirm) AlertDialog(onDismissRequest={confirm=false;pendingUri=null},
         title={Text("Импорт резервной копии")},
-        text={Text("Настройки и пользовательские данные из архива заменят соответствующие данные этого устройства. Перед продолжением экспортируйте текущую копию. Импорт вступит в силу после полного перезапуска приложения.")},
+        text={Text("Настройки и пользовательские данные из reserve_copy.json или ZIP заменят соответствующие данные этого устройства. Перед продолжением экспортируйте текущую копию. Импорт вступит в силу после полного перезапуска приложения.")},
         confirmButton={TextButton(onClick={
             val uri=pendingUri
             confirm=false;pendingUri=null
@@ -144,7 +141,9 @@ internal fun Q7HBackupSettings() {
                 scope.launch {
                     try {
                         val count=withContext(Dispatchers.IO){Q7HBackupManager.stageImport(context,uri)}
-                        message="Проверено $count файлов. Полностью закройте приложение и откройте снова: данные восстановятся до запуска интерфейса."
+                        val editable = Q7HReserveCopy.rememberWritableImport(context,uri)
+                        message="Проверено $count файлов. Полностью закройте приложение (включая процесс) и откройте снова: данные восстановятся до запуска интерфейса." +
+                            if (editable) "" else " Для обновления прежней копии Android может потребовать повторный выбор файла."
                     } catch(e:Exception){message="Импорт отклонён: ${e.localizedMessage}"}
                     finally{busy=false}
                 }

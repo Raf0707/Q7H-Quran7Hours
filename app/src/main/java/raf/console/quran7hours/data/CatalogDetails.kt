@@ -12,7 +12,7 @@ import java.util.concurrent.ConcurrentHashMap
 class CatalogDetails(private val context: Context) {
     private val original: JSONObject? by lazy {
         runCatching {
-            context.assets.open("catalog_details.json").bufferedReader().use { JSONObject(it.readText()) }
+            Q7HAssetIO.open(context, "catalog_details.json").bufferedReader().use { JSONObject(it.readText()) }
         }.getOrNull()
     }
     private val tafsir = TafsirStore(context)

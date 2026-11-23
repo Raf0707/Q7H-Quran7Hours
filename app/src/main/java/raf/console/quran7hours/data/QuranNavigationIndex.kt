@@ -77,8 +77,8 @@ object QuranNavigationIndex {
 }
 
 /** Per-page Quran details come from the same Azan.ru files as the Tafsir, not stale Java switches. */
-class QuranNavigationPageSource(context: Context) {
-    internal val v4 = QuranV4PageCatalog(context.applicationContext)
+class QuranNavigationPageSource(context: Context,
+    internal val v4: QuranV4PageCatalog = QuranV4PageCatalog(context.applicationContext)) {
     private val cache = ConcurrentHashMap<Int, List<QuranNavigationIndex.Ref>>()
     private val ayahPageCache = ConcurrentHashMap<QuranNavigationIndex.Ref,Int>()
     suspend fun verses(page: Int): List<QuranNavigationIndex.Ref> {

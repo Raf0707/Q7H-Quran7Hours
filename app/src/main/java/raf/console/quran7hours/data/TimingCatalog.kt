@@ -20,7 +20,7 @@ class TimingCatalog(private val ctx: Context) {
     val warnings = mutableListOf<String>()
 
     private fun readJson(name: String): JSONObject? = runCatching {
-        ctx.assets.open(name).bufferedReader().use { JSONObject(it.readText()) }
+        Q7HAssetIO.open(ctx, name).bufferedReader().use { JSONObject(it.readText()) }
     }.getOrNull()
 
     private fun key(segment: QuranCatalog.Segment) = when (segment) {

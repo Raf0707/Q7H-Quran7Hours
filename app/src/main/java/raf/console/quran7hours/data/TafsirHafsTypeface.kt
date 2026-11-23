@@ -48,7 +48,7 @@ object TafsirHafsTypeface {
                 // Use supplied assets first. The user's QCF4 range-01 font is not this font.
                 try {
                     val tmp = File(fontDir, "$FILE_NAME.tmp")
-                    app.assets.open(ASSET_PATH).use { src ->
+                    Q7HAssetIO.open(app, ASSET_PATH).use { src ->
                         tmp.outputStream().use { dst -> src.copyTo(dst) }
                     }
                     if (isUnicodeHafsFont(tmp)) {

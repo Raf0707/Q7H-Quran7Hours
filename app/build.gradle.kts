@@ -78,6 +78,15 @@ android {
     }
 }
 
+// Opt-in reports for diagnosing unnecessary recomposition and unstable models.
+// Off by default: no compile/reporting overhead in normal local and release builds.
+composeCompiler {
+    if (providers.gradleProperty("q7h.composeMetrics").orNull == "true") {
+        metricsDestination = layout.buildDirectory.dir("compose-compiler/metrics")
+        reportsDestination = layout.buildDirectory.dir("compose-compiler/reports")
+    }
+}
+
 // Room database schema export
 room {
     schemaDirectory("$projectDir/schemas")

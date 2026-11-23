@@ -45,7 +45,8 @@ internal fun Q7HReaderFloatingPlayer(
     endMode: AyahEndMode,
     onEndMode: (AyahEndMode) -> Unit,
     onPlayVerse: (Int, Int) -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    onBoundsChanged: (androidx.compose.ui.unit.IntRect?) -> Unit = {}
 ) {
     val density = LocalDensity.current
     val playerContext = androidx.compose.ui.platform.LocalContext.current
@@ -75,8 +76,28 @@ internal fun Q7HReaderFloatingPlayer(
         "row" -> rowY
         else -> fullY
     }
-    val pixelX = margin + (travelX * xPos).roundToInt()
-    val pixelY = margin + (travelY * yPos).roundToInt()
+    val pixelX = (margin + (travelX * .5f).roundToInt())
+        .coerceIn(0, (hostSize.width - measured.width).coerceAtLeast(0))
+    val pixelY = (margin + (travelY * yPos).roundToInt())
+        .coerceIn(0, (hostSize.height - measured.height).coerceAtLeast(0))
+    SideEffect {
+        onBoundsChanged(if (measured.width > 0 && measured.height > 0)
+            androidx.compose.ui.unit.IntRect(pixelX, pixelY, pixelX + measured.width, pixelY + measured.height)
+            else null)
+    }
+    fun resetLocation() {
+        when (display) {
+            "row" -> { rowY = 1f; prefs.readerPlayerRowY = 1f }
+            "square" -> {
+                squareX = .5f; squareY = 1f
+                prefs.readerPlayerSquareX = squareX; prefs.readerPlayerSquareY = squareY
+            }
+            else -> {
+                fullX = .5f; fullY = 1f
+                prefs.readerPlayerFullX = fullX; prefs.readerPlayerFullY = fullY
+            }
+        }
+    }
 
     fun mode(next: String) {
         if (next !in setOf("full", "row", "square")) return
@@ -86,7 +107,7 @@ internal fun Q7HReaderFloatingPlayer(
     fun move(delta: Offset) {
         when (display) {
             "square" -> {
-                squareX = if (travelX > 0) (squareX + delta.x / travelX).coerceIn(0f, 1f) else .5f
+                squareX = .5f
                 squareY = if (travelY > 0) (squareY + delta.y / travelY).coerceIn(0f, 1f) else .5f
                 prefs.readerPlayerSquareX = squareX
                 prefs.readerPlayerSquareY = squareY
@@ -98,7 +119,7 @@ internal fun Q7HReaderFloatingPlayer(
                     else .5f
             }
             else -> {
-                fullX = if (travelX > 0) (fullX + delta.x / travelX).coerceIn(0f, 1f) else .5f
+                fullX = .5f
                 fullY = if (travelY > 0) (fullY + delta.y / travelY).coerceIn(0f, 1f) else .5f
                 prefs.readerPlayerFullX = fullX
                 prefs.readerPlayerFullY = fullY
@@ -140,7 +161,10 @@ internal fun Q7HReaderFloatingPlayer(
     val duration = playback.durationMs.coerceAtLeast(1L)
     val actualFraction = (playback.positionMs.toFloat() / duration).coerceIn(0f, 1f)
     val availableWidth = with(density) { hostSize.width.toDp() }
-    val contentWidth = (availableWidth - 28.dp).coerceAtLeast(210.dp).coerceAtMost(395.dp)
+    // Never force a 210dp dialog onto a narrower host (split screen / compact phones).
+    // The row already scrolls its controls; keep the drag handle within the window.
+    val contentWidth = (availableWidth - 28.dp).coerceAtLeast(0.dp).coerceAtMost(395.dp)
+    val contentHeight = with(density) { (hostSize.height - margin * 2).coerceAtLeast(0).toDp() }
 
     Box(Modifier.fillMaxSize()) {
         Box(Modifier.align(Alignment.TopStart)
@@ -152,21 +176,33 @@ internal fun Q7HReaderFloatingPlayer(
                 tonalElevation = 5.dp, shadowElevation = 8.dp) {
                 when (display) {
                     "square" -> {
-                        // Direct dragging, not a long press. The tiny corner button only expands.
-                        Box(Modifier.size(68.dp).then(grip), contentAlignment = Alignment.Center) {
-                            IconButton(onClick = ::toggle, modifier = Modifier.size(53.dp)) {
-                                Icon(if (playback.playing) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                    if (playback.playing) "Остановить аят" else "Воспроизвести аят",
-                                    modifier = Modifier.size(29.dp))
+                        Column(Modifier.sizeIn(maxWidth=contentWidth,maxHeight=contentHeight)
+                            .width(108.dp).height(88.dp),
+                            horizontalAlignment=Alignment.CenterHorizontally) {
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                IconButton(onClick=::resetLocation,modifier=Modifier.size(31.dp)) {
+                                    Icon(Icons.Default.RestartAlt,"Вернуть квадрат",Modifier.size(19.dp))
+                                }
+                                IconButton(onClick=onClose,modifier=Modifier.size(31.dp)) {
+                                    Icon(Icons.Default.Close,"Закрыть плеер",Modifier.size(19.dp))
+                                }
+                                Box(Modifier.size(38.dp).then(grip),contentAlignment=Alignment.Center) {
+                                    Icon(Icons.Default.DragHandle,"Переместить плеер",Modifier.size(25.dp))
+                                }
                             }
-                            IconButton(onClick = { mode("full") }, modifier = Modifier
-                                .align(Alignment.TopEnd).size(23.dp)) {
-                                Icon(Icons.Default.OpenInFull, "Развернуть плеер", Modifier.size(15.dp))
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                IconButton(onClick=::toggle,modifier=Modifier.size(44.dp)) {
+                                    Icon(if(playback.playing)Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        if(playback.playing)"Остановить аят" else "Воспроизвести аят",Modifier.size(25.dp))
+                                }
+                                IconButton(onClick={mode("full")},modifier=Modifier.size(38.dp)) {
+                                    Icon(Icons.Default.OpenInFull,"Развернуть плеер",Modifier.size(21.dp))
+                                }
                             }
                         }
                     }
                     "row" -> {
-                        Row(Modifier.width(contentWidth).height(56.dp)
+                        Row(Modifier.width(contentWidth).heightIn(max=contentHeight).height(56.dp)
                             .padding(start=4.dp,end=4.dp),
                             verticalAlignment = Alignment.CenterVertically) {
                             // Actions may scroll, but the right-hand drag handle must
@@ -253,44 +289,47 @@ internal fun Q7HReaderFloatingPlayer(
                                 IconButton(onClick={reciterMenu=true},modifier=Modifier.size(30.dp)) {
                                     Icon(Icons.Default.AccountCircle,"Выбрать чтеца",Modifier.size(21.dp))
                                 }
-                                DropdownMenu(expanded=reciterMenu,onDismissRequest={reciterMenu=false}) {
-                                    Column(Modifier.heightIn(max=380.dp).verticalScroll(rememberScrollState())) {
-                                        if (endMode==AyahEndMode.ALL_RECITERS) {
-                                            DropdownMenuItem(text={Text("PERSON · участники и порядок")},
-                                                leadingIcon={Icon(Icons.Default.Edit,null)},
-                                                onClick={reciterMenu=false;personEditor=true})
-                                            HorizontalDivider()
+                                Q7HFastReciterPicker(
+                                    expanded = reciterMenu,
+                                    reciters = reciters,
+                                    error = reciterError,
+                                    selectedRepository = selectedReciter,
+                                    personMode = endMode == AyahEndMode.ALL_RECITERS,
+                                    onDismiss = { reciterMenu = false },
+                                    onPersonEditor = {
+                                        reciterMenu = false
+                                        personEditor = true
+                                    },
+                                    onSelect = { voice ->
+                                        reciterMenu = false
+                                        prefs.manuallySelectedReciter = voice.repository
+                                        if (endMode == AyahEndMode.ALL_RECITERS) {
+                                            prefs.reciterBeforeAllMode = voice.repository
+                                            prefs.personNeedsFirstPlay = false
                                         }
-                                        if(reciters.isEmpty()) DropdownMenuItem(
-                                            text={Text(reciterError.ifBlank {"Чтецы загружаются"})},onClick={reciterMenu=false})
-                                        reciters.forEach { voice ->
-                                            DropdownMenuItem(text={Text(voice.title)},onClick={
-                                                prefs.manuallySelectedReciter=voice.repository
-                                                if(endMode==AyahEndMode.ALL_RECITERS) {
-                                                    prefs.reciterBeforeAllMode=voice.repository
-                                                    prefs.personNeedsFirstPlay=false
-                                                }
-                                                onReciter(voice.repository);reciterMenu=false
-                                            },leadingIcon=if(voice.repository==selectedReciter)
-                                                ({ Icon(Icons.Default.Check,null) }) else null)
-                                        }
+                                        onReciter(voice.repository)
                                     }
-                                }
+                                )
                             }
                             IconButton(onClick={mode("full")},modifier=Modifier.size(30.dp)) {
                                 Icon(Icons.Default.UnfoldMore,"Развернуть плеер",Modifier.size(21.dp))
                             }
+                            } // scrollable row controls
+                            IconButton(onClick=::resetLocation,modifier=Modifier.size(30.dp)) {
+                                Icon(Icons.Default.RestartAlt,"Вернуть строку плеера на исходную позицию",
+                                    Modifier.size(21.dp))
+                            }
                             IconButton(onClick=onClose,modifier=Modifier.size(30.dp)) {
                                 Icon(Icons.Default.Close,"Закрыть и остановить",Modifier.size(21.dp))
                             }
-                            } // scrollable row controls
                             Box(Modifier.size(32.dp).then(grip),contentAlignment=Alignment.Center) {
                                 Icon(Icons.Default.DragHandle,"Переместить строку вверх или вниз",Modifier.size(25.dp))
                             }
                         }
                     }
                     else -> {
-                        Column(Modifier.width(contentWidth).padding(start=5.dp,end=5.dp,top=3.dp,bottom=5.dp)) {
+                        Column(Modifier.width(contentWidth).heightIn(max=contentHeight)
+                            .padding(start=5.dp,end=5.dp,top=3.dp,bottom=5.dp)) {
                             Row(verticalAlignment=Alignment.CenterVertically) {
                                 Spacer(Modifier.weight(1f))
                                 IconButton(onClick={mode("row")},modifier=Modifier.size(32.dp)) {
@@ -299,6 +338,9 @@ internal fun Q7HReaderFloatingPlayer(
                                 IconButton(onClick={mode("square")},modifier=Modifier.size(32.dp)) {
                                     Icon(Icons.Default.CloseFullscreen,"Свернуть в квадрат",Modifier.size(20.dp))
                                 }
+                                IconButton(onClick=::resetLocation,modifier=Modifier.size(32.dp)) {
+                                    Icon(Icons.Default.RestartAlt,"Вернуть плеер на исходную позицию",Modifier.size(20.dp))
+                                }
                                 IconButton(onClick=onClose,modifier=Modifier.size(32.dp)) {
                                     Icon(Icons.Default.Close,"Закрыть и остановить",Modifier.size(20.dp))
                                 }
@@ -306,11 +348,14 @@ internal fun Q7HReaderFloatingPlayer(
                                     Icon(Icons.Default.DragHandle,"Перетащить плеер",Modifier.size(27.dp))
                                 }
                             }
-                            Q7HAyahMiniPlayer(target=target,playback=playback,controller=controller,
-                                prefs=prefs,reciters=reciters,reciterError=reciterError,
-                                selectedReciter=selectedReciter,onReciter=onReciter,
-                                endMode=endMode,onEndMode=onEndMode,onPlayVerse=onPlayVerse)
-                            Q7HRangeBelowPlayer(SheetSection.TAFSIR,playback,controller)
+                            Column(Modifier.fillMaxWidth().weight(1f, fill=false)
+                                .verticalScroll(rememberScrollState())) {
+                                Q7HAyahMiniPlayer(target=target,playback=playback,controller=controller,
+                                    prefs=prefs,reciters=reciters,reciterError=reciterError,
+                                    selectedReciter=selectedReciter,onReciter=onReciter,
+                                    endMode=endMode,onEndMode=onEndMode,onPlayVerse=onPlayVerse)
+                                Q7HRangeBelowPlayer(SheetSection.TAFSIR,playback,controller)
+                            }
                         }
                     }
                 }

@@ -55,9 +55,24 @@ internal object Q7HSmartAyahMarker {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Profile>?) = size > 12
     }
 
-    private fun layout(context: Context, page: Int): Layout? = runCatching {
+    // Immutable assets-v3 layouts: memoize successful parses. Smart selection and
+    // playback overlays used to re-open and parse the same JSON for every tap/frame.
+    // Failed lookups are intentionally NOT cached (the asset installer may still run).
+    private val layoutCache = object : LinkedHashMap<Int, Layout>(36, .75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Layout>?): Boolean = size > 32
+    }
+
+    private fun layout(context: Context, page: Int): Layout? {
+        if (page !in 1..604) return null
+        synchronized(layoutCache) { layoutCache[page] }?.let { return it }
+        val result = parseLayout(context, page)
+        if (result != null) synchronized(layoutCache) { layoutCache[page] = result }
+        return result
+    }
+
+    private fun parseLayout(context: Context, page: Int): Layout? = runCatching {
         val filename = "quran/qpc-v4/layout/page-${page.toString().padStart(3, '0')}.json"
-        val root = context.assets.open(filename).bufferedReader(Charsets.UTF_8)
+        val root = raf.console.quran7hours.data.Q7HAssetIO.open(context, filename).bufferedReader(Charsets.UTF_8)
             .use { JSONObject(it.readText()) }
         if (root.optInt("page") != page) return null
         val rows = root.getJSONArray("lines")
@@ -335,7 +350,7 @@ internal object Q7HSmartAyahMarker {
     }
 
     private fun weights(context: Context, page: Int, words: List<Word>): FloatArray {
-        val face = runCatching { Typeface.createFromAsset(context.assets,
+        val face = runCatching { raf.console.quran7hours.data.Q7HAssetIO.typeface(context,
             "quran/qpc-v4/fonts/v2/p$page.ttf") }.getOrNull()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { typeface = face; textSize = 72f }
         val result = FloatArray(words.size) { index ->

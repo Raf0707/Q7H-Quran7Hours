@@ -96,7 +96,7 @@ class WordByWordStore(private val context: Context) {
         var raw: String? = null
         for (folder in assetNames) {
             raw = try {
-                context.assets.open("$folder/$name").bufferedReader(Charsets.UTF_8)
+                Q7HAssetIO.open(context, "$folder/$name").bufferedReader(Charsets.UTF_8)
                     .use { it.readText() }
             } catch (_: java.io.FileNotFoundException) { null }
               catch (error: Exception) {

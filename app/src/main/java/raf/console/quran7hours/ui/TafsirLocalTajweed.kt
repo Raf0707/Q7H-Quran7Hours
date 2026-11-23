@@ -47,7 +47,7 @@ private object LocalSurahRepository {
                 val filename =
                     "quran/data/surahs/%03d.json".format(surah)
 
-                val jsonText = context.assets.open(filename)
+                val jsonText = raf.console.quran7hours.data.Q7HAssetIO.open(context, filename)
                     .bufferedReader(Charsets.UTF_8)
                     .use { it.readText() }
 
@@ -208,8 +208,8 @@ private object TajweedMarkup {
 
 private fun loadUthmanicFont(context: Context): Typeface {
     return try {
-        Typeface.createFromAsset(
-            context.assets,
+        raf.console.quran7hours.data.Q7HAssetIO.typeface(
+            context,
             "quran/tafsir/UthmanicHafs1Ver18.ttf"
         )
     } catch (_: Exception) {

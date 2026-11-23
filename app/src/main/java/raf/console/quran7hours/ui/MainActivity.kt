@@ -9,9 +9,11 @@ import androidx.activity.compose.BackHandler
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.lifecycleScope
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
 import androidx.compose.ui.platform.LocalDensity
 import android.os.SystemClock
 import androidx.activity.compose.setContent
@@ -23,6 +25,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.withFrameNanos
@@ -81,15 +84,30 @@ class MainActivity : ComponentActivity() {
         // Restore validated user data BEFORE opening any preferences or SQLite databases.
         // If restoration fails, Q7HBackupManager restores the pre-import files.
         try {
-            Q7HBackupManager.applyPendingRestore(this)
+            val applied = Q7HBackupManager.applyPendingRestore(this)
+            if (applied) getSharedPreferences("q7h_install_flow", MODE_PRIVATE)
+                .edit().remove("restore_error").commit()
         } catch (error: Exception) {
             Log.e("Q7HBackup", "Cannot restore pending backup", error)
+            getSharedPreferences("q7h_install_flow", MODE_PRIVATE).edit()
+                .putString("restore_error", error.localizedMessage ?: "Резервная копия не восстановлена")
+                .commit()
         }
-        // Restore may have replaced the backup schedule preferences.
-        // Reconcile WorkManager with restored settings before rendering UI.
-        try { Q7HBackupSchedule.refresh(this) }
-        catch (e: Exception) { Log.w("Q7HBackup", "Unable to schedule backups", e) }
-        setContent { Quran7HoursScreen(this) }
+        // Only old incomplete EXPORT cache is removed; never delete recovery ZIP, SQLite,
+        // restored drawings or the Download/Q7H/reserve_copy.json file.
+        lifecycleScope.launch(Dispatchers.IO) {
+            Q7HBackupManager.cleanupAbandonedExportCache(this@MainActivity)
+        }
+        setContent { AssetInstallGate { Quran7HoursScreen(this) } }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // Captures new preference files or annotation writes that do not have
+        // a direct listener yet. Never include downloaded static asset packs.
+        if (getSharedPreferences("q7h_install_flow", MODE_PRIVATE)
+                .getBoolean("user_data_ready", false))
+            raf.console.quran7hours.data.Q7HBackupSchedule.requestSnapshot(this)
     }
 }
 
@@ -153,7 +171,10 @@ data class PlaybackSnapshot(
 private fun snapshot(player: MediaController?): PlaybackSnapshot = if (player == null) PlaybackSnapshot() else
     PlaybackSnapshot(
         mediaId = player.currentMediaItem?.mediaId.orEmpty(),
-        playing = player.isPlaying,
+        // Reflect a user's Play command immediately, even while Media3 buffers.
+        // `isPlaying` is false until STATE_READY and previously delayed the icon.
+        playing = player.playWhenReady && player.currentMediaItem != null &&
+            player.playbackState != Player.STATE_ENDED,
         positionMs = player.currentPosition.coerceAtLeast(0L),
         durationMs = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: 0L,
         ended = player.playbackState == Player.STATE_ENDED,
@@ -168,20 +189,66 @@ private fun snapshot(player: MediaController?): PlaybackSnapshot = if (player ==
         }
     )
 
-@OptIn(ExperimentalMaterial3Api::class, androidx.media3.common.util.UnstableApi::class)
+/** Snapshot built on IO. The Room constructor performs several migrations and
+ * cannot be invoked from Compose composition without blocking first paint. */
+private data class Q7HReaderStartup(
+    val database: LearningDatabase,
+    val bookmarks: List<LearningBookmark>,
+    val types: List<BookmarkType>,
+    val notes: List<LearningNote>,
+    val initialInk: Map<Int, List<InkStroke>>,
+    val initialPalette: List<InkPaletteColor>,
+    val timings: TimingCatalog
+)
+
 @Composable
 private fun Quran7HoursScreen(activity: MainActivity) {
+    val app = LocalContext.current.applicationContext
+    var startupError by remember { mutableStateOf<String?>(null) }
+    val prepared by produceState<Q7HReaderStartup?>(null, app) {
+        try {
+            value = withContext(Dispatchers.IO) {
+                Q7HPackedAssetStore.prepare(app)
+                // The canonical index is shared across all reader panels; first read is on IO.
+                Q7HNavigationCatalogCache.v4(app)
+                val database = LearningDatabase(app)
+                database.migrateLegacyBookmarks()
+                val first = UserPreferences(app).lastPage
+                val ink = (first - 2..first + 2).filter { it in 1..604 }
+                    .associateWith { database.loadInk(it) }
+                Q7HReaderStartup(database, database.bookmarks(), database.types(),
+                    database.notes(), ink, database.inkColors(), TimingCatalog(app))
+            }
+        } catch (failure: Exception) {
+            if (failure is kotlinx.coroutines.CancellationException) throw failure
+            Log.e("Q7HStartup", "Unable to prepare reading data", failure)
+            startupError = failure.localizedMessage ?: "Ошибка подготовки данных"
+        }
+    }
+    if (prepared == null) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (startupError == null) CircularProgressIndicator()
+            else Text("Не удалось открыть данные: $startupError", Modifier.padding(24.dp))
+        }
+    } else {
+        Quran7HoursScreenReady(activity, prepared!!)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, androidx.media3.common.util.UnstableApi::class)
+@Composable
+private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderStartup) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val prefs = remember { UserPreferences(context) }
     val mushaf = remember { MushafStore(context) }
-    val learningDb = remember { LearningDatabase(context).also { it.migrateLegacyBookmarks() } }
+    val learningDb = startup.database
     val catalogDetails = remember { CatalogDetails(context) }
     val tafsir = remember { TafsirStore(context) }
     val quranScript = remember { TafsirQuranScript(context) }
     val wordStore = remember { WordByWordStore(context) }
     val reciterRepository = remember(context.applicationContext) { ReciterRepository(context.applicationContext) }
-    val timings = remember { TimingCatalog(context) }
+    val timings = startup.timings
     val hadrConnection = remember { AudioConnection(context, AudioChannel.HADR) }
     val ayahConnection = remember { AudioConnection(context, AudioChannel.AYAH) }
     val hafizConnection = remember { AudioConnection(context, AudioChannel.HAFIZ) }
@@ -239,9 +306,35 @@ private fun Quran7HoursScreen(activity: MainActivity) {
             ayahFeedback = ""
         }
     }
-    var bookmarks by remember { mutableStateOf(learningDb.bookmarks()) }
-    var bookmarkTypes by remember { mutableStateOf(learningDb.types()) }
-    var learningNotes by remember { mutableStateOf(learningDb.notes()) }
+    var bookmarks by remember(learningDb) { mutableStateOf(startup.bookmarks) }
+    var bookmarkTypes by remember(learningDb) { mutableStateOf(startup.types) }
+    var learningNotes by remember(learningDb) { mutableStateOf(startup.notes) }
+    val learningWriteMutex = remember(learningDb) { kotlinx.coroutines.sync.Mutex() }
+    // User actions must never wait for Room. Capture all inputs on Main,
+    // serialize transactions on IO, then publish one consistent UI snapshot.
+    fun writeLearningData(write: () -> Unit) {
+        scope.launch {
+            try {
+                val (types, marks, notes) = withContext(Dispatchers.IO) {
+                    learningWriteMutex.lock()
+                    try {
+                        write()
+                        Triple(learningDb.types(), learningDb.bookmarks(), learningDb.notes())
+                    } finally { learningWriteMutex.unlock() }
+                }
+                bookmarkTypes = types
+                bookmarks = marks
+                learningNotes = notes
+            } catch (failure: Exception) {
+                if (failure is kotlinx.coroutines.CancellationException) throw failure
+                Log.e("Q7HLearning", "Unable to save user data", failure)
+                notice = "Не удалось сохранить данные. Проверьте свободное место."
+            }
+        }
+    }
+    // Types come from the startup snapshot and are refreshed by writeLearningData.
+    // Re-querying Room on *every popup open* caused an unnecessary IO task and
+    // a second recomposition just when the user expected the popup to appear.
     var bookmarkMenu by remember { mutableStateOf(false) }
     var typeEditor by remember { mutableStateOf<BookmarkType?>(null) }
     var newTypeEditor by remember { mutableStateOf(false) }
@@ -249,21 +342,41 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     var inkEditing by remember { mutableStateOf(false) }
     // Contextual ayah actions are available directly on the Mushaf page.
     var readerAyah by remember { mutableStateOf<Q7HReaderSelectedAyah?>(null) }
+    var readerPaletteY by remember { mutableFloatStateOf(prefs.readerQuickPaletteY) }
+    var readerPaletteMeasured by remember { mutableStateOf(IntSize.Zero) }
+    var readerPaletteTop by remember { mutableIntStateOf(0) }
+    var ayahFeedbackMeasured by remember { mutableStateOf(IntSize.Zero) }
+    var readerPlayerRect by remember { mutableStateOf<IntRect?>(null) }
     var readerAudioAyah by remember { mutableStateOf<Q7HReaderSelectedAyah?>(null) }
     var pendingReaderAudio by remember { mutableStateOf<Q7HReaderSelectedAyah?>(null) }
     var readerEraser by remember { mutableStateOf(false) }
     var showInk by remember { mutableStateOf(prefs.inkVisible) }
     var inkTool by remember { mutableStateOf(prefs.inkDefaultTool) }
+    // Settings are changed in another sheet while MainActivity remains composed.
+    LaunchedEffect(inkEditing) {
+        if (inkEditing) inkTool = prefs.inkDefaultTool
+    }
     var inkColor by remember { mutableLongStateOf(prefs.inkSelectedColor) }
     var inkSize by remember { mutableFloatStateOf(prefs.inkStrokeSize) }
-    var inkPalette by remember { mutableStateOf(learningDb.inkColors()) }
+    var inkPalette by remember(learningDb) { mutableStateOf(startup.initialPalette) }
     var inkToolbarState by remember { mutableStateOf(prefs.inkToolbarState) }
     var inkPanelX by remember { mutableFloatStateOf(prefs.inkPanelX.takeIf { it.isFinite() }?.coerceIn(0f,1f) ?: 0.5f) }
     var inkPanelY by remember { mutableFloatStateOf(prefs.inkPanelY.takeIf { it.isFinite() }?.coerceIn(0f,1f) ?: 0.5f) }
     var inkSquareX by remember { mutableFloatStateOf(prefs.inkSquareX.takeIf { it.isFinite() }?.coerceIn(0f,1f) ?: 0.5f) }
     var inkSquareY by remember { mutableFloatStateOf(prefs.inkSquareY.takeIf { it.isFinite() }?.coerceIn(0f,1f) ?: 0.5f) }
+    fun resetInkPosition() {
+        inkPanelX = .5f; inkPanelY = .77f
+        inkSquareX = .5f; inkSquareY = 1f
+        prefs.inkPanelX = inkPanelX; prefs.inkPanelY = inkPanelY
+        prefs.inkSquareX = inkSquareX; prefs.inkSquareY = inkSquareY
+    }
     var inkPanelSize by remember { mutableStateOf(IntSize.Zero) }
     var inkHostSize by remember { mutableStateOf(IntSize.Zero) }
+    // Once layout is measured, use device pixels (not dp) for decoding the page.
+    // Tablets therefore keep their original WebP detail instead of upscaling a
+    // downsampled phone bitmap. Source images cannot gain pixels they lack.
+    val mushafDecodeWidth = Q7HMushafDecodePolicy.targetWidth(inkHostSize.width)
+    val mushafDecodeHeight = Q7HMushafDecodePolicy.targetHeight(inkHostSize.height)
     var inkDraft by remember { mutableStateOf<InkStroke?>(null) }
     var inkExitPrompt by remember { mutableStateOf(false) }
     var lastInkDraftWrite by remember { mutableLongStateOf(0L) }
@@ -281,20 +394,19 @@ private fun Quran7HoursScreen(activity: MainActivity) {
         )
         val posX = if (square) inkSquareX else inkPanelX
         val posY = if (square) inkSquareY else inkPanelY
-        val xx = bounds.xAt(posX) + dxPx
+        val xx = bounds.xAt(posX)
         val yy = bounds.yAt(posY) + dyPx
         val beyond = with(inkDensity) { 18.dp.toPx() }
-        if (!square && (xx < -beyond || xx > bounds.travelX + beyond ||
-                yy < -beyond || yy > bounds.travelY + beyond)) {
+        if (!square && (yy < -beyond || yy > bounds.travelY + beyond)) {
             // Keep the user's last square location even when the full palette
             // is dragged outside its safe area.
             inkToolbarState = "square"
             persistInkPosition()
         } else if (square) {
-            inkSquareX = bounds.normalizedX(xx)
+            inkSquareX = .5f
             inkSquareY = bounds.normalizedY(yy)
         } else {
-            inkPanelX = bounds.normalizedX(xx)
+            inkPanelX = .5f
             inkPanelY = bounds.normalizedY(yy)
         }
     }
@@ -326,6 +438,18 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     val diaryConnection = if(separateHafiz) hafizConnection else ayahConnection
     val diaryController = if(separateHafiz) hafizController else ayahController
     val diarySnapshot = if(separateHafiz) hafizSnapshot else ayahSnapshot
+    // Tafsir/Hafiz rows contain only play/pause buttons, not seek sliders.
+    // Updating every row for each 800ms audio-position tick causes scroll jank.
+    // Keep the actual position in the floating player; pass a stable status-only
+    // snapshot to the two verse lists.
+    val ayahListSnapshot = remember(ayahSnapshot.mediaId, ayahSnapshot.playing,
+        ayahSnapshot.ended, ayahSnapshot.error) {
+        ayahSnapshot.copy(positionMs = 0L, durationMs = 0L)
+    }
+    val diaryListSnapshot = remember(diarySnapshot.mediaId, diarySnapshot.playing,
+        diarySnapshot.ended, diarySnapshot.error) {
+        diarySnapshot.copy(positionMs = 0L, durationMs = 0L)
+    }
     val diaryMode = if(separateHafiz) hafizMode else ayahMode
     LaunchedEffect(page) { QpcPreparedPages.start(context.applicationContext,tafsir,page) }
     LaunchedEffect(sheetVisibility.value) {
@@ -337,10 +461,45 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     val inkPageCache = remember(learningDb) {
         mutableMapOf<Int, androidx.compose.runtime.snapshots.SnapshotStateList<InkStroke>>()
     }
+    // Reading annotations through the synchronous Room facade while a pager leaf
+    // is composed causes UI-thread stalls. Prefetch neighboring page snapshots
+    // on IO. A page already edited in memory always takes precedence.
+    val prefetchedInk = remember(learningDb) {
+        java.util.concurrent.ConcurrentHashMap<Int, List<InkStroke>>().apply {
+            putAll(startup.initialInk)
+        }
+    }
+    val loadedInk = remember(learningDb) {
+        mutableStateMapOf<Int, Boolean>().apply {
+            startup.initialInk.keys.forEach { this[it] = true }
+        }
+    }
+    // The drawing layer must never synchronously read Room during composition,
+    // first tap or pager scroll. Empty lists are temporary view state, never
+    // persisted until the canonical Room snapshot has been loaded.
     fun strokesForPage(number: Int): androidx.compose.runtime.snapshots.SnapshotStateList<InkStroke> =
         inkPageCache.getOrPut(number) {
-            mutableStateListOf<InkStroke>().also { it.addAll(learningDb.loadInk(number)) }
+            mutableStateListOf<InkStroke>().also { list ->
+                prefetchedInk.remove(number)?.let { stored ->
+                    list.addAll(stored)
+                }
+            }
         }
+    // Current page first, then both neighbors; do all DB/JSON work on IO.
+    // Result assignment is on Main (Compose snapshot state is not mutated from IO).
+    LaunchedEffect(page, learningDb) {
+        val targets = listOf(page, page + 1, page - 1, page + 2, page - 2)
+            .filter { it in 1..604 && loadedInk[it] != true }
+        for (candidate in targets) {
+            val stored = withContext(Dispatchers.IO) { learningDb.loadInk(candidate) }
+            if (loadedInk[candidate] != true) {
+                val state = strokesForPage(candidate)
+                // Gestures are gated until load; do not overwrite live edits.
+                if (state.isEmpty()) state.addAll(stored)
+                loadedInk[candidate] = true
+            }
+        }
+    }
     val inkStrokes = remember(page) { strokesForPage(page) }
     val inkUndoHistory = remember(page) { mutableStateListOf<List<InkStroke>>() }
     val inkRedoHistory = remember(page) { mutableStateListOf<List<InkStroke>>() }
@@ -350,18 +509,34 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     var smartUndoAfter by remember { mutableStateOf<Map<Int,List<InkStroke>>?>(null) }
     var smartRedoAfter by remember { mutableStateOf<Map<Int,List<InkStroke>>?>(null) }
     var smartRedoBefore by remember { mutableStateOf<Map<Int,List<InkStroke>>?>(null) }
+    // A fast double may already modify markers when the third tap arrives.
+    // Store only smart-marker overlays (never hand-drawn notes) for precise rollback.
+    var optimisticDoubleMarks by remember {
+        mutableStateOf<Triple<Int,Long,Map<Int,List<InkStroke>>>?>(null)
+    }
+    // The third tap inherits the state BEFORE the speculative double tap.
+    // Do not delete a newly created highlight only to re-create it (visible flicker).
+    var paletteTripleBefore by remember {
+        mutableStateOf<Triple<Int,Long,Map<Int,List<InkStroke>>>?>(null)
+    }
     var inkSessionBaseline by remember(page) { mutableStateOf(inkStrokes.toList()) }
     val lifecycleOwner = LocalLifecycleOwner.current
     val currentInkPage = rememberUpdatedState(page)
+    val currentInkLoaded = rememberUpdatedState(loadedInk[page] == true)
     val currentInkStrokes = rememberUpdatedState(inkStrokes)
     val currentInkDraft = rememberUpdatedState(inkDraft)
     DisposableEffect(lifecycleOwner, learningDb) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                runCatching {
-                    learningDb.saveInk(currentInkPage.value,
-                        currentInkStrokes.value.toList() + listOfNotNull(currentInkDraft.value))
-                }.onFailure { Log.e("Q7HInk", "Unable to flush notes on pause", it) }
+            if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) &&
+                currentInkLoaded.value) {
+                // Never persist an empty placeholder before Room has loaded the page.
+                val closingPage = currentInkPage.value
+                val snapshot = currentInkStrokes.value.toList() + listOfNotNull(currentInkDraft.value)
+                learningDb.queueInkSave(closingPage, snapshot)
+                activity.lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { learningDb.flushInkWrites() }
+                        .onFailure { Log.e("Q7HInk", "Unable to flush notes on pause", it) }
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -375,7 +550,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
         title={Text("Сохранить изменения?")},
         text={Text("Графические пометки можно сохранить или выйти без новых изменений.")},
         confirmButton={TextButton(onClick={
-            learningDb.saveInk(page,inkStrokes.toList()+listOfNotNull(inkDraft))
+            learningDb.queueInkSave(page,inkStrokes.toList()+listOfNotNull(inkDraft))
             inkDraft=null; inkEditing=false; inkExitPrompt=false
             inkSessionSnapshots.clear()
             smartUndoBefore=null;smartUndoAfter=null;smartRedoAfter=null;smartRedoBefore=null
@@ -385,7 +560,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                 inkSessionSnapshots.forEach { (changedPage, original) ->
                     val list=strokesForPage(changedPage)
                     list.clear();list.addAll(original)
-                    learningDb.saveInk(changedPage,original)
+                    learningDb.queueInkSave(changedPage,original)
                 }
                 inkCheckpoint=inkStrokes.toList()
                 inkUndoHistory.clear();inkRedoHistory.clear()
@@ -425,7 +600,9 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     }
     // Sync user-edited Room palette when returning from Settings or opening drawing mode.
     LaunchedEffect(sheet, inkEditing) {
-        if (sheet == null || inkEditing) inkPalette = learningDb.inkColors()
+        if (sheet == null || inkEditing) inkPalette = withContext(Dispatchers.IO) {
+            learningDb.inkColors()
+        }
     }
     val systemDark = isSystemInDarkTheme()
     val dark = when (themeMode) { "dark" -> true; "light" -> false; else -> systemDark }
@@ -456,7 +633,9 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     var themeReveal by remember { mutableStateOf<ThemeRevealFrame?>(null) }
     val themeRevealProgress = remember { Animatable(0f) }
     var themeRevealBusy by remember { mutableStateOf(false) }
-    SideEffect {
+    LaunchedEffect(dark, canvasColor) {
+        // System bar updates are platform calls; do not repeat them on every
+        // Media3 position tick, scroll recomposition or ink pointer movement.
         // Navigation bar is the same shade as the page, not a grey/teal strip.
         @Suppress("DEPRECATION")
         activity.window.navigationBarColor = canvasColor.toArgb()
@@ -483,12 +662,55 @@ private fun Quran7HoursScreen(activity: MainActivity) {
         hadrConnection.close(); ayahConnection.close(); hafizConnection.close()
     } }
 
+    // Media3 events update the three play/pause indicators as soon as the
+    // controller receives the response, independent of the position timer.
+    // Listeners are tied to controller lifetimes and are always detached.
+    DisposableEffect(hadrController, ayahController, hafizController) {
+        val hadr = hadrController
+        val ayah = ayahController
+        val hafiz = hafizController
+        val hadrEvents = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                val next = snapshot(hadr)
+                if (hadrSnapshot != next) hadrSnapshot = next
+            }
+        }
+        val ayahEvents = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                val next = snapshot(ayah)
+                if (ayahSnapshot != next) ayahSnapshot = next
+            }
+        }
+        val hafizEvents = object : Player.Listener {
+            override fun onEvents(player: Player, events: Player.Events) {
+                val next = snapshot(hafiz)
+                if (hafizSnapshot != next) hafizSnapshot = next
+            }
+        }
+        hadr?.addListener(hadrEvents)
+        ayah?.addListener(ayahEvents)
+        hafiz?.addListener(hafizEvents)
+        onDispose {
+            hadr?.removeListener(hadrEvents)
+            ayah?.removeListener(ayahEvents)
+            hafiz?.removeListener(hafizEvents)
+        }
+    }
+
+    // A paused controller must not trigger recomposition of the entire reader
+    // every 300 ms. Only publish changed snapshots; poll slower while idle.
+    // Playback keeps an 800 ms position cadence; drags/seek events are handled
+    // directly by the controls and aren't forced to wait for this ticker.
     LaunchedEffect(hadrController, ayahController, hafizController) {
         while (isActive) {
-            hadrSnapshot = snapshot(hadrController)
-            ayahSnapshot = snapshot(ayahController)
-            hafizSnapshot = snapshot(hafizController)
-            delay(300)
+            val nextHadr = snapshot(hadrController)
+            val nextAyah = snapshot(ayahController)
+            val nextHafiz = snapshot(hafizController)
+            if (hadrSnapshot != nextHadr) hadrSnapshot = nextHadr
+            if (ayahSnapshot != nextAyah) ayahSnapshot = nextAyah
+            if (hafizSnapshot != nextHafiz) hafizSnapshot = nextHafiz
+            val playing = nextHadr.playing || nextAyah.playing || nextHafiz.playing
+            delay(if (playing) 800L else 1600L)
         }
     }
     // Stale-while-revalidate: NEVER wait for GitHub before enabling Play.
@@ -573,11 +795,14 @@ private fun Quran7HoursScreen(activity: MainActivity) {
     LaunchedEffect(page) { prefs.lastPage = page }
     // Decode immediate neighboring pages on IO threads. Swipe animation stays smooth,
     // without allocating dozens of decoded bitmaps or blocking the UI thread.
-    LaunchedEffect(page, variant) {
+    LaunchedEffect(page, variant, mushafDecodeWidth, mushafDecodeHeight) {
+        // Always decode the resumed page first. Only after it is in LRU do
+        // neighbouring pages contend for IO/decode time; avoid all-604 preloads.
+        mushaf.load(page, variant, mushafDecodeWidth, mushafDecodeHeight)
         withContext(Dispatchers.IO) {
             kotlinx.coroutines.coroutineScope {
-                if (page > 1) launch { mushaf.load(page - 1, variant) }
-                if (page < 604) launch { mushaf.load(page + 1, variant) }
+                if (page < 604) launch { mushaf.load(page + 1, variant, mushafDecodeWidth, mushafDecodeHeight) }
+                if (page > 1) launch { mushaf.load(page - 1, variant, mushafDecodeWidth, mushafDecodeHeight) }
             }
         }
     }
@@ -617,8 +842,8 @@ private fun Quran7HoursScreen(activity: MainActivity) {
         scope.launch {
             try {
                 val shownPage = pager.currentPage + 1
-                val oldFace = mushaf.load(shownPage, variant)
-                val newFace = mushaf.load(shownPage, nextVariant)
+                val oldFace = mushaf.load(shownPage, variant, mushafDecodeWidth, mushafDecodeHeight)
+                val newFace = mushaf.load(shownPage, nextVariant, mushafDecodeWidth, mushafDecodeHeight)
                 if (oldFace == null || newFace == null) {
                     commit()
                     return@launch
@@ -658,12 +883,12 @@ private fun Quran7HoursScreen(activity: MainActivity) {
         // Use MP3 directly in APK assets. AGP noCompress keeps it seekable;
         // no second 700 MB copy and no GitHub download are required.
         val validAsset = runCatching {
-            context.assets.openFd("quran/quran_7_hours.mp3").use { it.length > 10_000_000L }
+            AssetPackManager.audioFile(context).let { it.isFile && it.length() > 10_000_000L }
         }.getOrDefault(false)
         if (!validAsset) {
             notice = "Аудиозапись недоступна"
         } else {
-            hadrConnection.playHadr(Uri.parse("asset:///quran/quran_7_hours.mp3"), startMs)
+            hadrConnection.playHadr(Uri.fromFile(AssetPackManager.audioFile(context)), startMs)
         }
     }
     fun goToAyah(surah: Int, ayah: Int) {
@@ -844,7 +1069,11 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                     when (drawerTab) {
                         DrawerSection.CONTENTS -> NavigationContent(
                             segment = drawerSegment, onSegment = { drawerSegment = it }, currentPage = page,
-                            highlightedSurah = playingSurah, descriptions = catalogDetails,
+                            // Focus the reading ayah, never a different surah playing in the audio player.
+                            highlightedSurah = readerAyah?.takeIf { it.page == page }?.surah,
+                            highlightedAyah = readerAyah?.takeIf { it.page == page }?.ayah,
+                            isVisible = drawerState.targetValue == DrawerValue.Open,
+                            descriptions = catalogDetails,
                             onClick = { segment, index ->
                                 goToPage(QuranCatalog.startPages(segment).getOrNull(index - 1) ?: 1)
                                 scope.launch { drawerState.close() }
@@ -870,17 +1099,16 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                 bookmarks = bookmarks,
                                 onOpen = { goToPage(it); scope.launch { drawerState.close() } },
                                 onRemove = { id ->
-                                    // Detach notes first; deleting a bookmark never deletes notes.
-                                    learningNotes.filter { it.bookmarkId == id }.forEach { note ->
-                                        learningDb.saveNote(note.copy(
-                                            bookmarkId = null,
+                                    val bookmarkPage = bookmarks.firstOrNull { it.id == id }?.page
+                                    val detached = learningNotes.filter { it.bookmarkId == id }.map { note ->
+                                        note.copy(bookmarkId = null,
                                             scope = if(note.scope == NoteScope.NONE) NoteScope.PAGE else note.scope,
-                                            number = if(note.scope == NoteScope.NONE) bookmarks.firstOrNull { it.id == id }?.page ?: note.number else note.number
-                                        ))
+                                            number = if(note.scope == NoteScope.NONE) bookmarkPage ?: note.number else note.number)
                                     }
-                                    learningDb.removeBookmark(id)
-                                    bookmarks = learningDb.bookmarks()
-                                    learningNotes = learningDb.notes()
+                                    writeLearningData {
+                                        detached.forEach(learningDb::saveNote)
+                                        learningDb.removeBookmark(id)
+                                    }
                                 },
                                 onNote = { mark ->
                                     noteEditor = learningNotes.firstOrNull { it.bookmarkId == mark.id }
@@ -909,7 +1137,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                             notes = learningNotes, bookmarks = bookmarks,
                             onCreate = { noteEditor = LearningNote(scope = NoteScope.PAGE, number = page) },
                             onEdit = { noteEditor = it },
-                            onDelete = { id -> learningDb.deleteNote(id); learningNotes = learningDb.notes() },
+                            onDelete = { id -> writeLearningData { learningDb.deleteNote(id) } },
                             onOpen = { note ->
                                 if (note.scope == NoteScope.AYAH || note.scope == NoteScope.AYAH_RANGE) {
                                     goToAyah(note.surah, note.firstAyah)
@@ -956,12 +1184,12 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         val leafPage = index + 1
                         val leafStrokes = remember(leafPage) { strokesForPage(leafPage) }
                         val hiddenInkStrokes = remember(leafPage) { mutableStateListOf<InkStroke>() }
-                        val bitmap by produceState<android.graphics.Bitmap?>(null, index, variant) {
+                        val bitmap by produceState<android.graphics.Bitmap?>(null, index, variant, mushafDecodeWidth, mushafDecodeHeight) {
                             // An asset pack may finish extracting AFTER this page first appears.
                             // Do not permanently render "missing page" after one failed lookup.
                             var retryDelay = 800L
                             while (true) {
-                                val loaded = mushaf.load(index + 1, variant)
+                                val loaded = mushaf.load(index + 1, variant, mushafDecodeWidth, mushafDecodeHeight)
                                 if (loaded != null) {
                                     value = loaded
                                     break
@@ -1037,13 +1265,14 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                         tool = inkTool,
                                         inkColor = inkColor,
                                         width = inkSize,
-                                        editable = inkEditing && leafPage == page,
+                                        editable = inkEditing && leafPage == page && loadedInk[page] == true,
                                         // Use the physical page backdrop, not the outgoing page.
                                         coverColor = inkBackdrop,
                                         darkPage = dark,
                                         smartPrefs = prefs,
-                                        readerSmartGestures = showInk && !inkEditing && leafPage == page,
-                                        readerEraser = !inkEditing && readerEraser && leafPage == page,
+                                        readerSmartGestures = showInk && !inkEditing && leafPage == page &&
+                                            (page-2..page+2).filter { it in 1..604 }.all { loadedInk[it] == true },
+                                        readerEraser = !inkEditing && readerEraser && leafPage == page && loadedInk[page] == true,
                                         onSingleTap = {
                                             if(!inkEditing && leafPage==page) {
                                                 controlsLocked=false
@@ -1059,24 +1288,39 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                         },
                                         onDraft = { draft ->
                                             if (leafPage == page) {
-                                                inkDraft=draft
-                                                val now=SystemClock.uptimeMillis()
-                                                if(draft==null || now-lastInkDraftWrite>=280L) {
-                                                    // Capture even an unfinished gesture before a process kill.
-                                                    learningDb.saveInk(leafPage,
-                                                        leafStrokes.toList()+listOfNotNull(draft))
-                                                    lastInkDraftWrite=now
+                                                // Draw instantly; save a recovery checkpoint off-thread
+                                                // at most every 750 ms. Completed strokes are queued in
+                                                // onChanged, while ON_PAUSE forces durable final saving.
+                                                inkDraft = draft
+                                                val now = SystemClock.uptimeMillis()
+                                                if (draft != null && now - lastInkDraftWrite >= 750L) {
+                                                    learningDb.queueInkSave(leafPage,
+                                                        leafStrokes.toList() + draft)
+                                                    lastInkDraftWrite = now
                                                 }
                                             }
                                         },
                                         onSmartTap = { imagePoint ->
+                                            if (leafPage == page) {
+                                                // Capture BEFORE the asynchronous selection or removal begins.
+                                                // Triple taps can restore the prior highlighted state immediately.
+                                                paletteTripleBefore = null
+                                                optimisticDoubleMarks = Triple(
+                                                    leafPage, SystemClock.uptimeMillis(),
+                                                    listOf(leafPage-1, leafPage, leafPage+1)
+                                                        .filter { it in 1..604 }
+                                                        .associateWith { candidate ->
+                                                            strokesForPage(candidate).filter { it.tool == "smart_marker" }
+                                                        }
+                                                )
+                                            }
                                             if(leafPage==page) scope.launch {
                                                 val requestEpoch=smartTapEpoch.incrementAndGet()
                                                 val originalPage=leafPage
                                                 val originalVariant=variant
                                                 val originalEnvironment=smartEnvironment
                                                 val tappedBitmap=bitmap ?: return@launch
-                                                val originalColor=if (inkEditing) inkColor else 0xFF999999L
+                                                val originalColor=if (inkEditing) inkColor else prefs.inkSmartDefaultColor
                                                 // Geometry resolves asynchronously; success gets a brief snackbar.
                                                 val selected=withContext(Dispatchers.Default) {
                                                     runCatching { Q7HSmartAyahV10.select(context.applicationContext,
@@ -1116,7 +1360,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                             }
                                                             list.removeAll { it.tool=="smart_marker" &&
                                                                 it.text=="$prefix$targetPage" }
-                                                            learningDb.saveInk(targetPage,list.toList())
+                                                            learningDb.queueInkSave(targetPage,list.toList())
                                                         }
                                                         smartUndoAfter=affected.associateWith { strokesForPage(it).toList() }
                                                         smartRedoAfter=null;smartRedoBefore=null
@@ -1137,7 +1381,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                         }
                                                         if(!matches)continue
                                                         val otherBitmap=withContext(Dispatchers.IO) {
-                                                            mushaf.load(other,originalVariant)
+                                                            mushaf.load(other,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
                                                         } ?: continue
                                                         val result=withContext(Dispatchers.Default) {
                                                             runCatching { Q7HSmartAyahV10.select(context.applicationContext,
@@ -1173,7 +1417,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                             list.removeAll { it.tool == "smart_marker" &&
                                                                 it.text in newIds }
                                                         list.addAll(newMarks)
-                                                        learningDb.saveInk(targetPage,list.toList())
+                                                        learningDb.queueInkSave(targetPage,list.toList())
                                                     }
                                                     smartUndoAfter=markings.keys.associateWith {
                                                         strokesForPage(it).toList()
@@ -1225,7 +1469,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                     val expected = if(untagged.isNotEmpty()) {
                                                         if(targetPage==originalPage) selected.strokes
                                                         else {
-                                                            val otherBitmap=mushaf.load(targetPage,originalVariant)
+                                                            val otherBitmap=mushaf.load(targetPage,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
                                                             if(otherBitmap!=null) withContext(Dispatchers.Default) {
                                                                 runCatching { Q7HSmartAyahV10.select(
                                                                     context.applicationContext,mushaf,
@@ -1271,7 +1515,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                             inkRedoHistory.clear()
                                                         }
                                                         list.removeAll(entries.toSet())
-                                                        learningDb.saveInk(targetPage,list.toList())
+                                                        learningDb.queueInkSave(targetPage,list.toList())
                                                     }
                                                     smartUndoAfter=affected.keys.associateWith {
                                                         strokesForPage(it).toList()
@@ -1309,6 +1553,163 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                 playReaderVerse(match.ref.surah,match.ref.ayah)
                                             }
                                         },
+                                        onDoubleSuperseded = { action ->
+                                            if (leafPage == page) {
+                                                // Invalidate any still-running asynchronous smart-marker selection.
+                                                smartTapEpoch.incrementAndGet()
+                                                when (action) {
+                                                    "toggle" -> {
+                                                        val snapshot = optimisticDoubleMarks
+                                                        optimisticDoubleMarks = null
+                                                        if (snapshot != null && snapshot.first == leafPage &&
+                                                            SystemClock.uptimeMillis() - snapshot.second <= 1500L) {
+                                                            if (prefs.readerTripleAction == "palette") {
+                                                                // Keep the optimistic highlight on screen. A triple
+                                                                // tap must never perform remove -> add on an unmarked ayah.
+                                                                paletteTripleBefore = snapshot
+                                                            } else {
+                                                                // Other independently configurable triple actions
+                                                                // must still supersede the speculative double action.
+                                                                snapshot.third.forEach { (candidate, originalMarks) ->
+                                                                    val currentMarks = strokesForPage(candidate)
+                                                                    currentMarks.removeAll { it.tool == "smart_marker" }
+                                                                    currentMarks.addAll(originalMarks)
+                                                                    learningDb.queueInkSave(candidate, currentMarks.toList())
+                                                                }
+                                                                smartUndoBefore = null
+                                                                smartUndoAfter = null
+                                                                smartRedoBefore = null
+                                                                smartRedoAfter = null
+                                                                readerAyah = null
+                                                                ayahFeedback = ""
+                                                            }
+                                                        }
+                                                    }
+                                                    "palette" -> if (prefs.readerTripleAction != "palette") readerAyah = null
+                                                    "play" -> ayahController?.pause()
+                                                }
+                                            }
+                                        },
+                                        onSmartPalette = { imagePoint ->
+                                            // Consume the original state before launching asynchronous geometry work.
+                                            val originalTriple = paletteTripleBefore
+                                            paletteTripleBefore = null
+                                            if (leafPage == page) scope.launch {
+                                                val requestEpoch = smartTapEpoch.incrementAndGet()
+                                                val selectedPage = leafPage
+                                                val selectedVariant = variant
+                                                val image = bitmap ?: return@launch
+                                                val match = withContext(Dispatchers.Default) {
+                                                    runCatching { Q7HSmartAyahV10.select(context.applicationContext,
+                                                        mushaf, selectedVariant, image, selectedPage,
+                                                        imagePoint.x, imagePoint.y, prefs.inkSmartDefaultColor)
+                                                    }.getOrNull()
+                                                } ?: return@launch
+                                                if (smartTapEpoch.get() != requestEpoch || selectedPage != page ||
+                                                    selectedVariant != variant) return@launch
+                                                val exists = (selectedPage-1..selectedPage+1)
+                                                    .filter { it in 1..604 }.any { targetPage ->
+                                                        strokesForPage(targetPage).any { it.tool == "smart_marker" &&
+                                                            it.text == "smart:${match.ref.surah}:${match.ref.ayah}:$targetPage" }
+                                                    }
+                                                // Determine the state from BEFORE the second tap, not from
+                                                // the intermediate on-screen state that may already be toggled.
+                                                val trustedTriple = originalTriple?.takeIf {
+                                                    it.first == selectedPage &&
+                                                        SystemClock.uptimeMillis() - it.second <= 1500L
+                                                }
+                                                val wasHighlighted = trustedTriple?.third?.any { (candidate, before) ->
+                                                    val tag = "smart:${match.ref.surah}:${match.ref.ayah}:$candidate"
+                                                    before.any { it.tool == "smart_marker" && it.text == tag }
+                                                } == true
+                                                if (wasHighlighted) {
+                                                    // Only restore THIS ayah if a speculative double removed it.
+                                                    // Never wipe unrelated marks; never rebuild a newly made mark.
+                                                    if (!exists) {
+                                                        trustedTriple!!.third.forEach { (candidate, before) ->
+                                                            val tag = "smart:${match.ref.surah}:${match.ref.ayah}:$candidate"
+                                                            val old = before.filter {
+                                                                it.tool == "smart_marker" && it.text == tag
+                                                            }
+                                                            if (old.isNotEmpty()) {
+                                                                val current = strokesForPage(candidate)
+                                                                current.removeAll { it.tool == "smart_marker" && it.text == tag }
+                                                                current.addAll(old)
+                                                                learningDb.queueInkSave(candidate, current.toList())
+                                                            }
+                                                        }
+                                                        smartUndoBefore = null; smartUndoAfter = null
+                                                        smartRedoBefore = null; smartRedoAfter = null
+                                                        inkCheckpoint = inkStrokes.toList()
+                                                        ayahFeedback = ""
+                                                    }
+                                                    readerAyah = Q7HReaderSelectedAyah(
+                                                        match.ref.surah, match.ref.ayah, selectedPage)
+                                                } else if (exists) {
+                                                    // A NEW highlight was already applied by the instant double
+                                                    // action. Keep it untouched: no blink and no duplicate write.
+                                                    readerAyah = Q7HReaderSelectedAyah(
+                                                        match.ref.surah, match.ref.ayah, selectedPage)
+                                                } else {
+                                                    // The second tap was still resolving geometry when the third
+                                                    // arrived. Create the missing highlight exactly once.
+                                                    val color = prefs.inkSmartDefaultColor
+                                                    val markings = linkedMapOf(selectedPage to match.strokes.map {
+                                                        it.copy(color = color)
+                                                    })
+                                                    for (neighbor in listOf(selectedPage - 1, selectedPage + 1)) {
+                                                        if (neighbor !in 1..604) continue
+                                                        val included = withContext(Dispatchers.IO) {
+                                                            Q7HSmartAyahV10.includes(
+                                                                context.applicationContext, neighbor, match.ref)
+                                                        }
+                                                        if (!included) continue
+                                                        val neighborImage = withContext(Dispatchers.IO) {
+                                                            mushaf.load(neighbor, selectedVariant,
+                                                                mushafDecodeWidth, mushafDecodeHeight)
+                                                        } ?: continue
+                                                        val continuation = withContext(Dispatchers.Default) {
+                                                            runCatching {
+                                                                Q7HSmartAyahV10.select(
+                                                                    context.applicationContext, mushaf,
+                                                                    selectedVariant, neighborImage, neighbor,
+                                                                    0f, 0f, color, match.ref)
+                                                            }.getOrNull()
+                                                        } ?: continue
+                                                        markings[neighbor] = continuation.strokes.map {
+                                                            it.copy(color = color)
+                                                        }
+                                                    }
+                                                    if (smartTapEpoch.get() != requestEpoch || selectedPage != page ||
+                                                        selectedVariant != variant) return@launch
+                                                    smartUndoBefore = markings.keys.associateWith {
+                                                        strokesForPage(it).toList()
+                                                    }
+                                                    markings.forEach { (targetPage, newMarks) ->
+                                                        val marks = strokesForPage(targetPage)
+                                                        val newIds = newMarks.map { it.text }
+                                                            .filter { it.startsWith("smart:") }.toSet()
+                                                        if (newIds.isNotEmpty()) marks.removeAll {
+                                                            it.tool == "smart_marker" && it.text in newIds
+                                                        }
+                                                        marks.addAll(newMarks)
+                                                        learningDb.queueInkSave(targetPage, marks.toList())
+                                                    }
+                                                    smartUndoAfter = markings.keys.associateWith {
+                                                        strokesForPage(it).toList()
+                                                    }
+                                                    smartRedoBefore = null
+                                                    smartRedoAfter = null
+                                                    inkCheckpoint = inkStrokes.toList()
+                                                    readerAyah = Q7HReaderSelectedAyah(
+                                                        match.ref.surah, match.ref.ayah, selectedPage)
+                                                    readerEraser = false
+                                                    controlsVisible = false
+                                                    showBriefAyahFeedback(
+                                                        "Выделен · ${match.ref.surah}:${match.ref.ayah}")
+                                                }
+                                            }
+                                        },
                                         onTimedGesture = {
                                             if(leafPage==page) when(prefs.readerTimedGestureAction) {
                                                 "eraser" -> {
@@ -1338,27 +1739,14 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                     if (inkUndoHistory.size > 30) inkUndoHistory.removeAt(0)
                                                     inkCheckpoint = next
                                                     inkRedoHistory.clear()
-                                                    learningDb.saveInk(leafPage, next)
+                                                    learningDb.queueInkSave(leafPage, next)
                                                 }
                                             }
                                         },
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
-                            } else {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.spacedBy(12.dp),
-                                    modifier = Modifier.padding(16.dp)
-                                ) {
-                                    Icon(Icons.Default.MenuBook, null, modifier = Modifier.size(42.dp))
-                                    Text("Страница ${index + 1}")
-                                    Text(
-                                        "Проверяю ${"%03d".format(index + 1)} в ${mushaf.folderName(variant)}. Повторная загрузка выполняется автоматически.",
-                                        textAlign = TextAlign.Center
-                                    )
-                                }
-                            }
+                            } // Nothing misleading is drawn while a bitmap is being decoded.
                         }
                     }
                 }
@@ -1373,24 +1761,47 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         if(dark) 0xFFFFFFFFL else 0xFF202020L,
                         0xFFD8C5A6L,0xFFAF72DCL
                     ) + inkPalette.filter { it.custom }.sortedBy {it.sortOrder}.map {it.argb}
+                    val paletteMarginPx=with(inkDensity) { 8.dp.roundToPx() }
+                    val paletteWidth = readerPaletteMeasured.width.coerceAtMost(inkHostSize.width)
+                    val paletteHeight = readerPaletteMeasured.height.coerceAtMost(inkHostSize.height)
+                    val paletteX = ((inkHostSize.width-paletteWidth)/2).coerceAtLeast(0)
+                    val paletteTravel = (inkHostSize.height-paletteHeight).coerceAtLeast(0)
+                    val visualPaletteY = Q7HOverlayPlacement.paletteY(
+                        inkHostSize.height, paletteHeight, readerPaletteY, paletteX,
+                        paletteWidth, readerPlayerRect?.let {
+                            Q7HOverlayPlacement.Rect(it.left,it.top,it.right,it.bottom)
+                        }, paletteMarginPx)
+                    SideEffect { if (readerPaletteTop != visualPaletteY) readerPaletteTop = visualPaletteY }
+                    val latestVisualY = rememberUpdatedState(visualPaletteY)
+                    val paletteDrag = Modifier.pointerInput(paletteTravel, inkHostSize.height) {
+                        detectDragGestures { change, delta ->
+                            change.consume()
+                            if (paletteTravel > 0) {
+                                readerPaletteY = ((latestVisualY.value + delta.y) / paletteTravel)
+                                    .coerceIn(0f,1f)
+                                prefs.readerQuickPaletteY = readerPaletteY
+                            }
+                        }
+                    }
                     Surface(
                         modifier=Modifier
-                            .align(Alignment.BottomCenter)
-                            .padding(
-                                start = 10.dp,
-                                end = 10.dp,
-                                bottom = if(controlsVisible) 170.dp else 80.dp
-                            ),
+                            .align(Alignment.TopStart)
+                            .offset { IntOffset(paletteX,visualPaletteY) }
+                            .onSizeChanged { readerPaletteMeasured=it },
                         shape=RoundedCornerShape(24.dp),
                         color=MaterialTheme.colorScheme.surface,
                         contentColor=MaterialTheme.colorScheme.onSurface,
                         shadowElevation=9.dp,
                         tonalElevation=4.dp
                     ) {
-                        Row(Modifier.widthIn(max=390.dp).padding(horizontal=7.dp,vertical=5.dp)
-                            .horizontalScroll(rememberScrollState()),
+                        Row(Modifier.widthIn(max=with(inkDensity) {
+                            (inkHostSize.width.toDp() - 4.dp).coerceAtLeast(1.dp).coerceAtMost(390.dp)
+                        }).fillMaxWidth().padding(horizontal=5.dp,vertical=5.dp),
                             verticalAlignment=Alignment.CenterVertically,
-                            horizontalArrangement=Arrangement.spacedBy(5.dp)) {
+                            horizontalArrangement=Arrangement.spacedBy(3.dp)) {
+                            Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
+                                verticalAlignment=Alignment.CenterVertically,
+                                horizontalArrangement=Arrangement.spacedBy(5.dp)) {
                             Text("${directAyah.surah}:${directAyah.ayah}",
                                 style=MaterialTheme.typography.labelSmall)
                             val paletteArgb=tajweedColors.map {it.argb} + extraColors
@@ -1414,7 +1825,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                                     changed=true
                                                 }
                                             }
-                                            if(changed)learningDb.saveInk(targetPage,markList.toList())
+                                            if(changed)learningDb.queueInkSave(targetPage,markList.toList())
                                         }
                                         readerAyah=null
                                     }
@@ -1425,14 +1836,25 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                             },modifier=Modifier.size(35.dp)) {
                                 Icon(Icons.Default.PlayArrow,"Слушать этот аят",Modifier.size(23.dp))
                             }
+                            } // Only color chips and play button scroll; fixed controls stay visible.
+                            IconButton(onClick={
+                                readerPaletteY = .76f; prefs.readerQuickPaletteY = readerPaletteY
+                            },modifier=Modifier.size(34.dp)) {
+                                Icon(Icons.Default.RestartAlt,"Вернуть палитру на исходную позицию",Modifier.size(20.dp))
+                            }
                             IconButton(onClick={readerAyah=null},modifier=Modifier.size(34.dp)) {
                                 Icon(Icons.Default.Close,"Закрыть цвета",Modifier.size(20.dp))
                             }
+                            Icon(Icons.Default.DragHandle,"Переместить палитру только вверх или вниз",
+                                modifier=Modifier.size(30.dp).then(paletteDrag))
                         }
                     }
                 }
                 // Three movable shapes share the existing Tafsir Media3 channel.
                 val audioRef = readerAudioAyah
+                LaunchedEffect(audioRef, sheet, inkEditing) {
+                    if (audioRef == null || sheet != null || inkEditing) readerPlayerRect = null
+                }
                 if (audioRef != null && sheet == null && !inkEditing) {
                     Q7HReaderFloatingPlayer(
                         target=audioRef.surah to audioRef.ayah,
@@ -1442,7 +1864,11 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         selectedReciter=selectedReciter,onReciter=::selectAyahReciter,
                         endMode=ayahMode,onEndMode=::selectAyahMode,
                         onPlayVerse=::playReaderVerse,
+                        onBoundsChanged={ bounds ->
+                            if (readerPlayerRect != bounds) readerPlayerRect = bounds
+                        },
                         onClose={
+                            readerPlayerRect = null
                             // Close means STOP; collapsing never stops background audio.
                             pendingReaderAudio=null
                             ayahController?.pause()
@@ -1479,7 +1905,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         inkHostSize, inkPanelSize, inkToolbarState == "square",
                         inkDensity.density
                     )
-                    val currentX = if (inkToolbarState == "square") inkSquareX else inkPanelX
+                    val currentX = .5f
                     val currentY = if (inkToolbarState == "square") inkSquareY else inkPanelY
                     Box(Modifier.align(Alignment.TopStart)
                         .offset { IntOffset(bounds.xAt(currentX).toInt(), bounds.yAt(currentY).toInt()) }
@@ -1501,12 +1927,17 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         orderedTools=prefs.inkToolOrder,
                         smartPrefs=prefs,
                         onCreateColor={chosen,meaning ->
-                            learningDb.addInkColor(chosen,meaning)
-                            inkPalette=learningDb.inkColors()
                             inkColor=chosen;prefs.inkSelectedColor=chosen
+                            scope.launch {
+                                val fresh = withContext(Dispatchers.IO) {
+                                    learningDb.addInkColor(chosen,meaning)
+                                    learningDb.inkColors()
+                                }
+                                inkPalette = fresh
+                            }
                         },
                         onSave={
-                            learningDb.saveInk(page,inkStrokes.toList()+listOfNotNull(inkDraft))
+                            learningDb.queueInkSave(page,inkStrokes.toList()+listOfNotNull(inkDraft))
                             inkDraft=null;inkEditing=false
                             inkSessionSnapshots.clear()
                             smartUndoBefore=null;smartUndoAfter=null
@@ -1533,6 +1964,14 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         onVerticalDrag={dp -> inkMove(0f,with(inkDensity){dp.dp.toPx()})},
                         onHorizontalDrag={dp -> inkMove(with(inkDensity){dp.dp.toPx()},0f)},
                         onDragFinished={persistInkPosition()},
+                        onResetPosition={ resetInkPosition(); persistInkPosition() },
+                        onClose={
+                            learningDb.queueInkSave(page, inkStrokes.toList() + listOfNotNull(inkDraft))
+                            inkDraft=null; inkEditing=false
+                            inkSessionSnapshots.clear()
+                            smartUndoBefore=null; smartUndoAfter=null
+                            smartRedoBefore=null; smartRedoAfter=null
+                        },
                         maxPanelHeight = if (inkHostSize.height > 0)
                             with(inkDensity) { inkHostSize.height.toDp() - 10.dp }
                                 .coerceAtLeast(150.dp)
@@ -1544,7 +1983,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                 before.forEach { (changedPage, marks) ->
                                     val target=strokesForPage(changedPage)
                                     target.clear();target.addAll(marks)
-                                    learningDb.saveInk(changedPage,marks)
+                                    learningDb.queueInkSave(changedPage,marks)
                                 }
                                 if(inkUndoHistory.isNotEmpty())inkUndoHistory.removeAt(inkUndoHistory.lastIndex)
                                 inkCheckpoint=inkStrokes.toList()
@@ -1556,7 +1995,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                 val prior = inkUndoHistory.removeAt(inkUndoHistory.lastIndex)
                                 inkStrokes.clear(); inkStrokes.addAll(prior)
                                 inkCheckpoint = prior
-                                learningDb.saveInk(page, prior)
+                                learningDb.queueInkSave(page, prior)
                             }
                         },
                         onRedo = {
@@ -1569,7 +2008,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                 redo.forEach { (changedPage, marks) ->
                                     val target=strokesForPage(changedPage)
                                     target.clear();target.addAll(marks)
-                                    learningDb.saveInk(changedPage,marks)
+                                    learningDb.queueInkSave(changedPage,marks)
                                 }
                                 inkCheckpoint=inkStrokes.toList()
                                 smartUndoAfter=redo;smartRedoAfter=null;smartRedoBefore=null
@@ -1578,7 +2017,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                 val redo = inkRedoHistory.removeAt(inkRedoHistory.lastIndex)
                                 inkStrokes.clear(); inkStrokes.addAll(redo)
                                 inkCheckpoint = redo
-                                learningDb.saveInk(page, redo)
+                                learningDb.queueInkSave(page, redo)
                             }
                         }, onClear = { clearInkDialog = true })
                     }
@@ -1591,8 +2030,8 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                 ) {
                     val actionSlot: @Composable (String) -> Unit = { key ->
                         when(key) {
-                            "panel" -> IconButton(onClick = { switchSheet(preferredSheet) }) {
-                                Icon(Icons.Default.KeyboardArrowUp,"Открыть панель")
+                            "panel" -> IconButton(onClick = { switchSheet(SheetSection.TAFSIR) }) {
+                                Icon(Icons.Default.KeyboardArrowUp,"Открыть Тафсир")
                             }
                             "contents" -> IconButton(onClick = {
                                 drawerTab=DrawerSection.CONTENTS
@@ -1618,43 +2057,42 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         }
                         LearningBookmarkMenu(
                             expanded = bookmarkMenu, page = page,
-                            types = if(bookmarkMenu) learningDb.types() else bookmarkTypes,
+                            types = bookmarkTypes,
                             bookmarks = bookmarks,
                             onDismiss = { bookmarkMenu = false },
                             onToggle = { type ->
-                                val current = bookmarks.firstOrNull { it.page == page && it.typeId == type.id }
-                                if (current != null) {
-                                    learningNotes.filter { it.bookmarkId == current.id }.forEach { note ->
-                                        learningDb.saveNote(note.copy(
-                                            bookmarkId = null,
+                                val pageAtClick = page
+                                val current = bookmarks.firstOrNull { it.page == pageAtClick && it.typeId == type.id }
+                                val detached = if (current == null) emptyList() else learningNotes
+                                    .filter { it.bookmarkId == current.id }.map { note ->
+                                        note.copy(bookmarkId = null,
                                             scope = if(note.scope == NoteScope.NONE) NoteScope.PAGE else note.scope,
-                                            number = if(note.scope == NoteScope.NONE) current.page else note.number
-                                        ))
+                                            number = if(note.scope == NoteScope.NONE) current.page else note.number)
                                     }
-                                    learningDb.removeBookmark(current.id)
-                                } else learningDb.addBookmark(page, type.id)
-                                bookmarks = learningDb.bookmarks()
-                                learningNotes = learningDb.notes()
                                 bookmarkMenu = false
+                                writeLearningData {
+                                    if (current != null) {
+                                        detached.forEach(learningDb::saveNote)
+                                        learningDb.removeBookmark(current.id)
+                                    } else learningDb.addBookmark(pageAtClick, type.id)
+                                }
                             },
                             onEdit = { typeEditor = it; bookmarkMenu = false },
                             onCreate = { newTypeEditor = true; bookmarkMenu = false },
                             onRemove = {
-                                // Remove all bookmarks attached to the CURRENT page;
-                                // bookmarks elsewhere and notes are left untouched.
-                                bookmarks.filter { it.page == page }.forEach { mark ->
-                                    learningNotes.filter { it.bookmarkId == mark.id }.forEach { note ->
-                                        learningDb.saveNote(note.copy(
-                                            bookmarkId = null,
+                                val chosenMarks = bookmarks.filter { it.page == page }
+                                val detached = chosenMarks.flatMap { mark ->
+                                    learningNotes.filter { it.bookmarkId == mark.id }.map { note ->
+                                        note.copy(bookmarkId = null,
                                             scope = if(note.scope == NoteScope.NONE) NoteScope.PAGE else note.scope,
-                                            number = if(note.scope == NoteScope.NONE) mark.page else note.number
-                                        ))
+                                            number = if(note.scope == NoteScope.NONE) mark.page else note.number)
                                     }
-                                    learningDb.removeBookmark(mark.id)
                                 }
-                                bookmarks = learningDb.bookmarks()
-                                learningNotes = learningDb.notes()
                                 bookmarkMenu = false
+                                writeLearningData {
+                                    detached.forEach(learningDb::saveNote)
+                                    chosenMarks.forEach { learningDb.removeBookmark(it.id) }
+                                }
                             }
                         )
                     }
@@ -1667,7 +2105,9 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                 Icon(Icons.Default.FindInPage,"Перейти")
                             }
                             "draw" -> IconButton(onClick={
-                                if(!inkEditing) {
+                                if (loadedInk[page] != true) {
+                                    notice = "Подготавливаем графические заметки страницы…"
+                                } else if(!inkEditing) {
                                     inkSessionBaseline=inkStrokes.toList()
                                     inkSessionSnapshots.clear()
                                     inkSessionSnapshots[page]=inkSessionBaseline
@@ -1676,7 +2116,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                                     inkEditing=true
                                     showInk=true; prefs.inkVisible=true
                                 } else {
-                                    learningDb.saveInk(page,inkStrokes.toList()+listOfNotNull(inkDraft))
+                                    learningDb.queueInkSave(page,inkStrokes.toList()+listOfNotNull(inkDraft))
                                     inkDraft=null;inkEditing=false
                                     inkSessionSnapshots.clear()
                                     smartUndoBefore=null;smartUndoAfter=null
@@ -1691,34 +2131,23 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         readerDark=dark, action=actionSlot
                     )
                 }
-                AnimatedVisibility(
-                    visible = !bottomNavigation && controlsVisible && !controlsLocked && !inkEditing,
-                    enter = fadeIn(), exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
-                ) {
-                    Surface(
-                        onClick = { sheet = if (sheetVisibility.value.includes(preferredSheet))
-                            preferredSheet else SheetSection.SETTINGS },
-                        modifier = Modifier.size(width = 52.dp, height = 28.dp),
-                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.96f),
-                        shape = RoundedCornerShape(18.dp),
-                        shadowElevation = 2.dp
-                    ) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                Icons.Default.KeyboardArrowUp,
-                                contentDescription = "Открыть панель аудио, тафсира и настроек",
-                                tint = MaterialTheme.colorScheme.onPrimaryContainer
-                            )
-                        }
-                    }
-                }
+                // The Tafsir up-arrow is now INSIDE the main navigation toolbar.
+                // Do not render a second floating arrow below it.
                 AnimatedVisibility(
                     visible = ayahFeedback.isNotBlank(),
                     enter = fadeIn(), exit = fadeOut(),
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                        .padding(start=20.dp, end=20.dp,
-                            bottom=if(readerAyah!=null) 148.dp else 75.dp)
+                    modifier = Modifier.align(Alignment.TopCenter)
+                        .offset { IntOffset(0, if (readerAyah != null && readerPaletteMeasured.height > 0) {
+                            val gap = with(inkDensity) { 8.dp.roundToPx() }
+                            val above = readerPaletteTop - ayahFeedbackMeasured.height - gap
+                            val below = readerPaletteTop + readerPaletteMeasured.height + gap
+                            val freeBelow = inkHostSize.height - below
+                            (if (above >= 0 && (freeBelow < ayahFeedbackMeasured.height || above >= 0)) above else below)
+                                .coerceIn(0,(inkHostSize.height-ayahFeedbackMeasured.height).coerceAtLeast(0))
+                        } else (inkHostSize.height-ayahFeedbackMeasured.height-with(inkDensity){75.dp.roundToPx()})
+                            .coerceAtLeast(0)) }
+                        .padding(horizontal=20.dp)
+                        .onSizeChanged { ayahFeedbackMeasured = it }
                 ) {
                     Snackbar(
                         modifier = Modifier.widthIn(max=320.dp),
@@ -1752,27 +2181,21 @@ private fun Quran7HoursScreen(activity: MainActivity) {
             BookmarkTypeEditor(initial = existing,
                 onDismiss = { typeEditor = null; newTypeEditor = false },
                 onSave = { name, purpose, color, icon ->
-                    learningDb.saveType(existing?.id, name, purpose, color, icon)
-                    bookmarkTypes = learningDb.types()
-                    bookmarks = learningDb.bookmarks()
                     typeEditor = null; newTypeEditor = false
+                    writeLearningData { learningDb.saveType(existing?.id, name, purpose, color, icon) }
                 },
                 onDelete = existing?.takeIf { it.custom }?.let { removable ->
                     ({
-                        learningDb.deleteCustomType(removable.id)
-                        bookmarkTypes = learningDb.types()
-                        bookmarks = learningDb.bookmarks()
-                        learningNotes = learningDb.notes()
                         typeEditor = null
+                        writeLearningData { learningDb.deleteCustomType(removable.id) }
                     })
                 })
         }
         noteEditor?.let { editing ->
             LearningNoteEditor(initial = editing, bookmarks = bookmarks,
                 onDismiss = { noteEditor = null }, onSave = { result ->
-                    learningDb.saveNote(result)
-                    learningNotes = learningDb.notes()
                     noteEditor = null
+                    writeLearningData { learningDb.saveNote(result) }
                 })
         }
         if (clearInkDialog) AlertDialog(onDismissRequest = { clearInkDialog = false },
@@ -1783,7 +2206,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                 if (inkUndoHistory.size > 30) inkUndoHistory.removeAt(0)
                 inkStrokes.clear(); inkRedoHistory.clear()
                 inkCheckpoint = emptyList()
-                learningDb.saveInk(page, emptyList())
+                learningDb.queueInkSave(page, emptyList())
                 clearInkDialog = false
             }) { Text("Очистить") } },
             dismissButton = { TextButton(onClick = { clearInkDialog = false }) { Text("Отмена") } })
@@ -1897,7 +2320,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         page = page, store = tafsir,
                         quranScript = quranScript, tajweed = tajweed,
                         wordStore = wordStore,
-                        playback = ayahSnapshot, controller = ayahController,
+                        playback = ayahListSnapshot, controller = ayahController,
                         reciters = reciters, reciterError = reciterError,
                         selectedReciter = selectedReciter,
                         onReciter = ::selectAyahReciter,
@@ -1960,7 +2383,7 @@ private fun Quran7HoursScreen(activity: MainActivity) {
                         onRangeRequestConsumed = { bottomRangeSerial = 0 },
                         page = page, tafsir = tafsir, prefs = prefs, db = learningDb,
                         tajweed = tajweed,wordStore=wordStore,
-                        playback=diarySnapshot, controller=diaryController,
+                        playback=diaryListSnapshot, controller=diaryController,
                         reciters=reciters,reciterError=reciterError,
                         selectedReciter=selectedReciter,
                         onReciter={ chosen ->

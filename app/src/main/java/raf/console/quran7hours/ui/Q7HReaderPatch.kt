@@ -31,6 +31,9 @@ import raf.console.quran7hours.data.UserPreferences
 import raf.console.quran7hours.media.Q7HRangeState
 import raf.console.quran7hours.media.AudioChannel
 import kotlin.math.abs
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Q7H_PATCH_20261115: reading preferences kept outside the Room schema. */
 internal object Q7HReaderOptions {
@@ -156,11 +159,13 @@ internal object Q7HAyahCategoryStore {
 @Composable
 internal fun Q7HAyahCategoryPopup(
     surah: Int, ayah: Int, expanded: Boolean, onDismiss: () -> Unit,
-    database: LearningDatabase
+    database: LearningDatabase, onTypesChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    var types by remember(database, expanded) {
-        mutableStateOf(if(expanded) database.types() else emptyList())
+    var types by remember(database) { mutableStateOf<List<BookmarkType>>(emptyList()) }
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(database, expanded) {
+        if (expanded) types = withContext(Dispatchers.IO) { database.types() }
     }
     var editing by remember { mutableStateOf<BookmarkType?>(null) }
     var creating by remember { mutableStateOf(false) }
@@ -180,16 +185,37 @@ internal fun Q7HAyahCategoryPopup(
         BookmarkTypeEditor(
             initial=old, onDismiss={ creating=false; editing=null },
             onSave={name,purpose,color, icon->
-                val id=database.saveType(old?.id,name,purpose,color,icon)
-                types=database.types()
-                if(old==null) Q7HAyahCategoryStore.assign(context,surah,ayah,id)
+                val oldId = old?.id
                 creating=false;editing=null
+                scope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            val id = database.saveType(oldId,name,purpose,color,icon)
+                            id to database.types()
+                        }
+                    }
+                    result.onSuccess { (id, updated) ->
+                        types = updated
+                        onTypesChanged()
+                        if(oldId==null) Q7HAyahCategoryStore.assign(context,surah,ayah,id)
+                    }.onFailure { android.util.Log.e("Q7HBookmark", "Cannot save ayah category",it) }
+                }
             },
             onDelete=old?.takeIf{it.custom}?.let{item-> ({
-                Q7HAyahCategoryStore.removeType(context,item.id)
-                database.deleteCustomType(item.id)
-                types=database.types()
                 editing=null
+                scope.launch {
+                    val result = runCatching {
+                        withContext(Dispatchers.IO) {
+                            database.deleteCustomType(item.id)
+                            database.types()
+                        }
+                    }
+                    result.onSuccess { updated ->
+                        Q7HAyahCategoryStore.removeType(context,item.id)
+                        types=updated
+                        onTypesChanged()
+                    }.onFailure { android.util.Log.e("Q7HBookmark", "Cannot delete ayah category",it) }
+                }
             })}
         )
     }

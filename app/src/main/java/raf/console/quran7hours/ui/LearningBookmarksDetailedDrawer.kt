@@ -37,7 +37,9 @@ internal fun LearningBookmarksDetailedDrawer(
     onNote: (LearningBookmark) -> Unit
 ) {
     val context = LocalContext.current.applicationContext
-    val pageSource = remember(context) { QuranNavigationPageSource(context) }
+    val pageSource by produceState<QuranNavigationPageSource?>(null, context) {
+        value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context)
+    }
     Column(modifier = Modifier.fillMaxSize()) {
         Text(
             text = "Мои закладки (${bookmarks.size})",
@@ -62,9 +64,9 @@ internal fun LearningBookmarksDetailedDrawer(
                     key1 = mark.page,
                     key2 = pageSource
                 ) {
-                    value = withContext(Dispatchers.IO) {
-                        pageSource.summary(mark.page)
-                    }
+                    value = pageSource?.let { source ->
+                        withContext(Dispatchers.IO) { source.summary(mark.page) }
+                    } ?: "Подготовка каталога…"
                 }
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Row(

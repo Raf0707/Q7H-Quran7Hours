@@ -32,6 +32,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.activity.compose.BackHandler
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -99,8 +101,10 @@ fun AudioPanel(
     val marks = remember(category, timings) { timings.marks(category) }
     val timedActive = if (playback.mediaId == "hadr") timings.at(category, playback.positionMs) else null
     val context = androidx.compose.ui.platform.LocalContext.current
-    val v4Navigation = remember(context.applicationContext) { QuranV4PageCatalog(context.applicationContext) }
-    val active = timedActive ?: v4Navigation.segmentForPage(category, currentPage)
+    val v4Navigation by produceState<QuranV4PageCatalog?>(null, context.applicationContext) {
+        value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.v4(context.applicationContext)
+    }
+    val active = timedActive ?: v4Navigation?.segmentForPage(category, currentPage) ?: 1
     val initialIndex = marks.indexOfFirst { it.number == active }.coerceAtLeast(0)
     val listState = remember(category) { LazyListState(initialIndex, 0) }
     LaunchedEffect(category, active) {
@@ -404,8 +408,10 @@ internal fun TafsirPanel(
     }
     val originalQpc = remember(context.applicationContext) { OriginalQpcTafsirRepository(context.applicationContext) }
     val qpcVerses = prepared?.qpc.orEmpty()
-    val v4ForRange = remember(context.applicationContext) { QuranV4PageCatalog(context.applicationContext) }
-    val firstVerse = v4ForRange.first(page)
+    val v4ForRange by produceState<QuranV4PageCatalog?>(null, context.applicationContext) {
+        value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.v4(context.applicationContext)
+    }
+    val firstVerse = v4ForRange?.first(page)
     var showAyahRange by remember { mutableStateOf(false) }
     LaunchedEffect(rangeRequest) {
         if (rangeRequest > 0) { showAyahRange = true; onRangeRequestConsumed() }
@@ -486,7 +492,7 @@ internal fun TafsirPanel(
             contentPadding = PaddingValues(top = 14.dp, bottom = 24.dp)
         ) {
             if (page == 1) {
-                item(key = "istiaza-basmala") {
+                item(key = "istiaza-basmala", contentType = "preface") {
                     IstiazaBasmalaCard(
                         onPlay = onPlayPreface,
                         playing = PrefacePart.entries.firstOrNull { part ->
@@ -496,7 +502,7 @@ internal fun TafsirPanel(
                 }
             }
             if (loadedVerses.isEmpty()) {
-                item(key = "empty-tafsir") {
+                item(key = "empty-tafsir", contentType = "empty") {
                     Text("Тафсир страницы $page недоступен",
                         modifier = Modifier.padding(20.dp))
                 }
@@ -509,12 +515,12 @@ internal fun TafsirPanel(
                         // Surah names separate chapters even in audio-only mode.
                         // Translation and explanation remain independently controlled
                         // inside the introduction card.
-                        item(key = "surah_intro_${intro.surah}") {
+                        item(key = "surah_intro_${intro.surah}", contentType = "intro") {
                             Q7HSurahIntroductionCard(intro, store, display)
                         }
                     }
                 }
-                item(key = "${verse.surah}:${verse.ayah}") {
+                item(key = "${verse.surah}:${verse.ayah}", contentType = "ayah") {
                 // Separate link coordinates and return address for EACH ayah.
                 val q7hFootnotes = remember(page, verse.surah, verse.ayah) { Q7HFootnoteNavigator() }
                 ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
@@ -579,6 +585,9 @@ internal fun TafsirPanel(
                                 verse.surah, verse.ayah,
                                 dictionaries[verse.surah to verse.ayah].orEmpty(),
                                 fontSizeSp = display.dictionarySp,
+                                translationFontSizeSp = display.dictionaryTranslationSp,
+                                tajweed = tajweed,
+                                qpc = qpcVerses[verse.surah to verse.ayah],
                                 initiallyExpanded = dictionaryOnly
                             )
                         }
@@ -729,10 +738,14 @@ internal fun AyahWordDictionary(
     ayah: Int,
     words: List<WordByWordStore.Word>,
     fontSizeSp: Float,
-    initiallyExpanded: Boolean
+    initiallyExpanded: Boolean,
+    translationFontSizeSp: Float = (fontSizeSp * .69f).coerceIn(13f,30f),
+    tajweed: Boolean = false,
+    qpc: OriginalQpcAyah? = null
 ) {
     var expanded by remember(surah, ayah, initiallyExpanded) { mutableStateOf(initiallyExpanded) }
-    val dictionaryTranslationSp = (fontSizeSp - 4f).coerceAtLeast(10f)
+    val dictionaryTranslationSp = translationFontSizeSp.coerceIn(13f,30f)
+    val verifiedGlyphs = remember(qpc, words) { q7hVerifiedDictionaryGlyphs(qpc,words) }
     val note = remember(surah, ayah) { Q7HAqidahDictionaryNotes.note(surah, ayah) ?: AqidahVerseNotes.note(surah, ayah) }
     OutlinedCard(shape = RoundedCornerShape(14.dp), modifier = Modifier.fillMaxWidth()) {
         Column(Modifier.fillMaxWidth()) {
@@ -769,15 +782,25 @@ internal fun AyahWordDictionary(
                         )
                     } else {
                         // Every original word, every repetition; no Arabic roots or morphology.
-                        words.forEach { word ->
+                        words.forEachIndexed { index, word ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 verticalAlignment = Alignment.Top,
                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                             ) {
-                                Text(word.arabic, fontSize = fontSizeSp.sp,
-                                    style = TextStyle(textDirection = TextDirection.Rtl))
-                                Text("— ${word.translationRu}", modifier = Modifier.weight(1f),
+                                if (verifiedGlyphs != null) {
+                                    // Exactly the source glyph and physical page font of the full ayah.
+                                    Q7HAdjustableOriginalQpcText(
+                                        OriginalQpcAyah(listOf(verifiedGlyphs[index])),
+                                        tajweed, fontSizeSp,
+                                        modifier = Modifier.weight(.43f)
+                                    )
+                                } else {
+                                    Text(word.arabic, modifier = Modifier.weight(.43f),
+                                        fontSize = fontSizeSp.sp,
+                                        style = TextStyle(textDirection = TextDirection.Rtl))
+                                }
+                                Text("— ${word.translationRu}", modifier = Modifier.weight(.57f),
                                     fontSize = dictionaryTranslationSp.sp,
                                     lineHeight = (dictionaryTranslationSp * 1.45f).sp)
                             }
@@ -836,7 +859,6 @@ internal fun AyahAudioControls(
     val reciterKeyboard = LocalSoftwareKeyboardController.current
     var reciterMenu by remember { mutableStateOf(false) }
     var personEditor by remember { mutableStateOf(false) }
-    var searching by remember { mutableStateOf("") }
     var dragging by remember { mutableStateOf(false) }
     var fraction by remember { mutableFloatStateOf(0f) }
     val duration = playback.durationMs
@@ -993,57 +1015,35 @@ internal fun AyahAudioControls(
                     tint = MaterialTheme.colorScheme.primary
                 )
             }
-            DropdownMenu(expanded = reciterMenu, onDismissRequest = {
-                reciterMenu = false
-                reciterFocusManager.clearFocus()
-                reciterKeyboard?.hide()
-            },
-                modifier = Modifier.heightIn(max = 370.dp)) {
-                Text("Выберите чтеца", modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                    style = MaterialTheme.typography.titleSmall)
-                if (endMode == AyahEndMode.ALL_RECITERS) {
-                    DropdownMenuItem(text = { Text("PERSON · участники и порядок") },
-                        leadingIcon = { Icon(Icons.Default.Edit,null) },onClick = {
-                            reciterMenu=false; personEditor=true
-                            reciterFocusManager.clearFocus();reciterKeyboard?.hide()
-                        })
-                    HorizontalDivider()
-                }
-                if (reciters.isEmpty()) Text(reciterError.ifBlank { "Загрузка 43 чтецов…" },
-                    modifier = Modifier.padding(12.dp), color = MaterialTheme.colorScheme.error)
-                else {
-                    OutlinedTextField(value = searching, onValueChange = { searching = it },
-                        modifier = Modifier.width(250.dp).padding(horizontal = 8.dp),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = {
-                            reciterFocusManager.clearFocus()
-                            reciterKeyboard?.hide()
-                        }),
-                        singleLine = true, placeholder = { Text("Поиск") })
-                    val filtered = remember(reciters, searching) {
-                        reciters.filter { searching.isBlank() || it.title.contains(searching, true) ||
-                            it.repository.contains(searching, true) }
+            Q7HFastReciterPicker(
+                expanded = reciterMenu,
+                reciters = reciters,
+                error = reciterError,
+                selectedRepository = selectedReciter,
+                personMode = endMode == AyahEndMode.ALL_RECITERS,
+                onDismiss = {
+                    reciterMenu = false
+                    reciterFocusManager.clearFocus()
+                    reciterKeyboard?.hide()
+                },
+                onPersonEditor = {
+                    reciterMenu = false
+                    personEditor = true
+                    reciterFocusManager.clearFocus()
+                    reciterKeyboard?.hide()
+                },
+                onSelect = { reciter ->
+                    reciterMenu = false
+                    reciterFocusManager.clearFocus()
+                    reciterKeyboard?.hide()
+                    prefs.manuallySelectedReciter = reciter.repository
+                    if (endMode == AyahEndMode.ALL_RECITERS) {
+                        prefs.reciterBeforeAllMode = reciter.repository
+                        prefs.personNeedsFirstPlay = false
                     }
-                    filtered.forEach { reciter ->
-                        DropdownMenuItem(text = { Text(reciter.title) },
-                            leadingIcon = {
-                                if (reciter.repository == selectedReciter) Icon(Icons.Default.Check, null)
-                                else Spacer(Modifier.size(20.dp))
-                            },
-                            onClick = {
-                                prefs.manuallySelectedReciter = reciter.repository
-                                if (endMode == AyahEndMode.ALL_RECITERS) {
-                                    prefs.reciterBeforeAllMode = reciter.repository
-                                    prefs.personNeedsFirstPlay = false
-                                }
-                                onReciter(reciter.repository)
-                                reciterMenu = false
-                                reciterFocusManager.clearFocus()
-                                reciterKeyboard?.hide()
-                            })
-                    }
+                    onReciter(reciter.repository)
                 }
-            }
+            )
         }
     }
     if (personEditor) Q7HPersonReciterEditor(reciters) { personEditor = false }
@@ -1098,18 +1098,116 @@ fun SettingsPanel(
                 }
             }
         }
+    var settingsCategory by rememberSaveable { mutableStateOf<String?>(null) }
+    BackHandler(settingsCategory != null) { settingsCategory = null }
+    LaunchedEffect(settingsCategory) { scroll.scrollTo(0) }
     Column(Modifier.fillMaxSize().then(clearOnOutsideTap)
         .clickable(interactionSource=blankTapSource, indication=null) {
             focusManager.clearFocus(); keyboard?.hide()
         }.verticalScroll(scroll).padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(13.dp)) {
+        if (settingsCategory == null) {
+            Text("Настройки", style = MaterialTheme.typography.headlineSmall)
+            Text("Выберите раздел. Регуляторы открываются отдельно, чтобы их нельзя было случайно задеть при прокрутке.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Surface(onClick={ settingsCategory="legend" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Цвета таджвида",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="ink" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Графические заметки",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="appearance" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Оформление и Мусхаф",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="audio" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Аудиоплееры",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="text" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Тафсир и Дневник хафиза",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="panels" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Панели и навигация",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="actions" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Быстрые действия",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+            Surface(onClick={ settingsCategory="backup" },
+                shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
+                Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    Text("Резервные копии",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Icon(Icons.Default.ChevronRight,"Открыть раздел")
+                }
+            }
+        } else {
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                IconButton(onClick={ settingsCategory=null }) {
+                    Icon(Icons.Default.ArrowBack,"Назад к разделам")
+                }
+                Text(when(settingsCategory) {
+                    "legend" -> "Цвета таджвида"
+                    "ink" -> "Графические заметки"
+                    "appearance" -> "Оформление и Мусхаф"
+                    "audio" -> "Аудиоплееры"
+                    "text" -> "Тафсир и Дневник хафиза"
+                    "panels" -> "Панели и навигация"
+                    "actions" -> "Быстрые действия"
+                    "backup" -> "Резервные копии"
+                    else -> "Настройки"
+                },style=MaterialTheme.typography.titleLarge)
+            }
+            HorizontalDivider()
+            when(settingsCategory) {
+                "legend" -> {
         // Q7H_TAJWEED_LEGEND: permanent, read-only QPC V4 reference before theme.
         Q7HTajweedColorLegend(
             dark = mode == "dark" || (mode == "system" && isSystemInDarkTheme())
         )
         HorizontalDivider()
+
+                }
+                "ink" -> {
         Q7HInkSettingsSection(prefs)
         HorizontalDivider()
+
+                }
+                "appearance" -> {
         Text("Оформление и чтение", style = MaterialTheme.typography.headlineSmall)
         Text("Тема", style = MaterialTheme.typography.titleMedium)
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
@@ -1146,8 +1244,8 @@ fun SettingsPanel(
         SettingsSwitch("Таджвид", tajweed, setTajweed)
         SettingsSwitch("Автоматическое перелистывание по проверенным таймингам", autoFlip, setAutoFlip)
         SettingsSwitch("Не выключать экран", keepAwake, setKeepAwake)
-        Q7HAdditionalReaderSettings()
-        HorizontalDivider()
+                }
+                "audio" -> {
         Text("Аудиоплееры аятов",style=MaterialTheme.typography.titleMedium)
         SettingsSwitch("Отдельный плеер для Дневника хафиза",separateHafiz,setSeparateHafiz)
         Text(if(separateHafiz) "Тафсир и Дневник хафиза сохраняют своё воспроизведение отдельно."
@@ -1233,6 +1331,9 @@ fun SettingsPanel(
             color = MaterialTheme.colorScheme.onSurfaceVariant)
         // Tafsir display settings remain immediately below audio settings.
         HorizontalDivider()
+
+                }
+                "text" -> {
         val context = androidx.compose.ui.platform.LocalContext.current
         val tafsirDisplay = remember(context.applicationContext) {
             SharedTafsirDisplayOptions.get(context.applicationContext)
@@ -1244,10 +1345,25 @@ fun SettingsPanel(
         HorizontalDivider()
         Q7HSliderRtlSettingsSection()
         HorizontalDivider()
+
+                }
+                "panels" -> {
         Q7HSheetVisibilitySettings()
         HorizontalDivider()
+        Q7HAdditionalReaderSettings()
+        HorizontalDivider()
+
+                }
+                "actions" -> {
         Q7HQuickActionSettings()
+
+                }
+                "backup" -> {
         Q7HBackupSettings()
+
+                }
+            }
+        }
         Spacer(Modifier.height(20.dp))
     }
 }

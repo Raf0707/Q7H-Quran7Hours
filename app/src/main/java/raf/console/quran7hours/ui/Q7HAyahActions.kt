@@ -102,7 +102,9 @@ internal fun Q7HAyahActions(
     var composition by remember { mutableStateOf<Q7HVerseAction?>(null) }
     var quick by remember { mutableStateOf(Q7HQuickAction.get(context)) }
     val saved = Q7HAyahBookmarks.contains(context,content.surah,content.ayah)
-    val bookmarkTypes = remember(database) { database.types() }
+    // Shared in-memory snapshot is loaded on IO during reader startup. Each
+    // verse card must NOT issue its own Room query while scrolling.
+    var bookmarkTypes by remember(database) { mutableStateOf(database.typesSnapshot()) }
     val markIds = Q7HAyahCategoryStore.typeIds(context,content.surah,content.ayah)
     val primaryMark = bookmarkTypes.firstOrNull { it.id in markIds }
     fun execute(action: Q7HVerseAction) {
@@ -146,7 +148,8 @@ internal fun Q7HAyahActions(
         }
     }
     Q7HAyahCategoryPopup(content.surah,content.ayah,bookmarkPopup,
-        onDismiss={bookmarkPopup=false},database=database)
+        onDismiss={bookmarkPopup=false},database=database,
+        onTypesChanged={ bookmarkTypes = database.typesSnapshot() })
     if(composition!=null) Q7HVerseComposer(content,composition!!,onClose={composition=null})
 }
 
@@ -228,17 +231,21 @@ internal fun Q7HAyahBookmarksDrawer(
 ) {
     val context = LocalContext.current
     val entries = Q7HAyahBookmarks.list(context)
-    val types = remember(database) { database.types() }
-    val pages = remember(context.applicationContext) {
-        QuranNavigationPageSource(context.applicationContext)
+    val types by produceState<List<raf.console.quran7hours.data.BookmarkType>>(
+        emptyList(), database
+    ) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { database.types() }
+    }
+    val pages by produceState<QuranNavigationPageSource?>(null, context.applicationContext) {
+        value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context.applicationContext)
     }
     Column(Modifier.fillMaxSize()) {
         Text("Закладки по аятам (${entries.size})",Modifier.padding(14.dp),style=MaterialTheme.typography.titleMedium)
         if(entries.isEmpty()) Text("Закладок по аятам пока нет.",Modifier.padding(14.dp))
         LazyColumn(modifier=Modifier.weight(1f),contentPadding=PaddingValues(10.dp)) {
             items(entries,key={"${it.first}:${it.second}"}) { (surah,ayah) ->
-                val page by produceState<Int?>(null, surah, ayah) {
-                    value=pages.pageOf(QuranNavigationIndex.Ref(surah,ayah))
+                val page by produceState<Int?>(null, surah, ayah, pages) {
+                    value=pages?.pageOf(QuranNavigationIndex.Ref(surah,ayah))
                 }
                 val pos=remember(surah,ayah) {
                     QuranNavigationIndex.position(QuranNavigationIndex.Ref(surah,ayah))
@@ -252,7 +259,7 @@ internal fun Q7HAyahBookmarksDrawer(
                                 Text("Аят $ayah · стр. ${page ?: "…"}",style=MaterialTheme.typography.labelSmall)
                                 Text("Джуз ${pos.juz}, ${pos.juzQuarter}/4 · Хизб ${pos.hizb}, ${pos.hizbHalf}/2",
                                     style=MaterialTheme.typography.labelSmall)
-                                page?.let { Text("Манзиль ${pages.v4.segmentForPage(QuranCatalog.Segment.MANZIL,it)}",
+                                page?.let { Text("Манзиль ${pages?.v4?.segmentForPage(QuranCatalog.Segment.MANZIL,it) ?: 1}",
                                     style=MaterialTheme.typography.labelSmall) }
                             }
                         }

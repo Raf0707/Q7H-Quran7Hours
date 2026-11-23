@@ -5,6 +5,10 @@ import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withContext
@@ -25,48 +29,89 @@ internal object QpcPreparedPages {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var repo: OriginalQpcTafsirRepository? = null
     private var owner: Context? = null
+    private var warmJob: Job? = null
     private val ready = object : LinkedHashMap<Int, QpcPreparedPage>(6, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, QpcPreparedPage>?): Boolean = size > 5
     }
+    // Prepared QPC text and warmed font faces have different lifecycles.
+    // Neighbor pages can preparse metadata without generating four color/font
+    // combinations that may never be displayed.
+    private val fontsReady = HashSet<Int>()
 
-    suspend fun page(context: Context, store: TafsirStore, number: Int): QpcPreparedPage =
-        withContext(Dispatchers.IO) {
-            val app = context.applicationContext
-            // Serialize preparation so the 604-page index is only constructed once.
-            lock.lock()
-            try {
-                if (owner !== app) {
-                    owner = app
-                    repo = OriginalQpcTafsirRepository(app)
-                    ready.clear()
+    private suspend fun readPage(context: Context, store: TafsirStore, number: Int,
+                                 warmFonts: Boolean): QpcPreparedPage = withContext(Dispatchers.IO) {
+        val app = context.applicationContext
+        lock.lock()
+        try {
+            currentCoroutineContext().ensureActive()
+            if (owner !== app) {
+                owner = app
+                repo = OriginalQpcTafsirRepository(app)
+                synchronized(ready) { ready.clear() }
+                fontsReady.clear()
+            }
+            val cached = synchronized(ready) { ready[number] }
+            if (cached != null) {
+                if (warmFonts && number !in fontsReady) {
+                    warmOriginalQpcFonts(app, cached.qpc.values)
+                    warmAdjustableQpcFonts(app, cached.qpc.values)
+                    fontsReady.add(number)
                 }
-                ready[number]?.let { return@withContext it }
-                val readingPage = store.readingPage(number)
-                val verses = readingPage?.verses.orEmpty()
-                val qpc = repo!!.forPage(number, verses)
-                // Both variants are ready before this object becomes visible to Compose.
+                return@withContext cached
+            }
+            val readingPage = store.readingPage(number)
+            currentCoroutineContext().ensureActive()
+            val verses = readingPage?.verses.orEmpty()
+            val qpc = repo!!.forPage(number, verses)
+            currentCoroutineContext().ensureActive()
+            if (warmFonts) {
                 warmOriginalQpcFonts(app, qpc.values)
                 warmAdjustableQpcFonts(app, qpc.values)
-                QpcPreparedPage(verses, qpc, readingPage?.introductions.orEmpty()).also { ready[number] = it }
-            } finally {
-                lock.unlock()
+                fontsReady.add(number)
             }
-        }
+            val result = QpcPreparedPage(verses, qpc, readingPage?.introductions.orEmpty())
+            synchronized(ready) {
+                ready[number] = result
+                // Limit both the payload and its warmed-state bookkeeping.
+                fontsReady.retainAll(ready.keys)
+            }
+            result
+        } finally { lock.unlock() }
+    }
+
+    suspend fun page(context: Context, store: TafsirStore, number: Int): QpcPreparedPage =
+        readPage(context, store, number, warmFonts = true)
 
     fun cached(number: Int): QpcPreparedPage? = synchronized(ready) { ready[number] }
 
-    /** Called immediately on activity creation, without waiting for panel opening. */
+    /** Latest swipe wins. Old neighbor-preload jobs must not queue behind the current page. */
     fun start(context: Context, store: TafsirStore, currentPage: Int) {
         if (currentPage !in 1..604) return
-        scope.launch {
+        warmJob?.cancel()
+        warmJob = scope.launch {
             try {
-                page(context, store, currentPage)
-                // Small neighborhood only. Preloading all 1208 TTFs would be wasteful.
-                if (currentPage < 604) page(context, store, currentPage + 1)
-                if (currentPage > 1) page(context, store, currentPage - 1)
+                // Leave the first few frames and bitmap decoding uncontended.
+                // When swiping rapidly, the superseded job is cancelled here.
+                delay(350L)
+                currentCoroutineContext().ensureActive()
+                // Decode and swipe must take priority over QPC font generation.
+                // Reading pages in the Mushaf does not display those font faces.
+                readPage(context, store, currentPage, warmFonts = false)
+                currentCoroutineContext().ensureActive()
+                if (currentPage < 604) readPage(context, store, currentPage + 1, warmFonts = false)
+                currentCoroutineContext().ensureActive()
+                if (currentPage > 1) readPage(context, store, currentPage - 1, warmFonts = false)
+                // Wait for the user to stop paging before warming TTFs. The
+                // current job is cancelled immediately when the next page arrives.
+                delay(650L)
+                currentCoroutineContext().ensureActive()
+                readPage(context, store, currentPage, warmFonts = true)
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // A newer page is already being prepared.
             } catch (e: Exception) {
                 Log.w("QpcWarmup", "QPC preloading failed on page $currentPage", e)
             }
         }
     }
+
 }

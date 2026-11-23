@@ -43,7 +43,7 @@ class TafsirQuranScript(private val context: Context) {
         synchronized(cache) { cache[surah]?.let { return it } }
         val file = "tafsir_quran/${surah.toString().padStart(3, '0')}.json"
         val result: Map<Int, Ayah> = try {
-            val content = context.assets.open(file).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val content = Q7HAssetIO.open(context, file).bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(content)
             require(root.getInt("surah") == surah)
             val verses = root.getJSONArray("ayahs")

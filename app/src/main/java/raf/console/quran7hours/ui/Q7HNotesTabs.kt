@@ -22,12 +22,7 @@ internal fun Q7HGraphicNotesDrawer(db: LearningDatabase, onOpenGraphic: (Int) ->
     var refresh by remember { mutableIntStateOf(0) }
     Column(Modifier.fillMaxSize()) {
             val graphicPages by produceState<List<Pair<Int,Int>>?>(null,db,refresh) {
-                value = withContext(Dispatchers.IO) {
-                    (1..604).mapNotNull { page ->
-                        val count = runCatching { db.loadInk(page).size }.getOrDefault(0)
-                        if (count>0) page to count else null
-                    }
-                }
+                value = withContext(Dispatchers.IO) { db.graphicPageCounts() }
             }
             Row(Modifier.fillMaxWidth().padding(12.dp),verticalAlignment=Alignment.CenterVertically){
                 Text("Страницы с пометками: ${graphicPages?.size ?: "…"}",

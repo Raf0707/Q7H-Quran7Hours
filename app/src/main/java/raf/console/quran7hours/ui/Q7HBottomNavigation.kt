@@ -1,5 +1,6 @@
 package raf.console.quran7hours.ui
 
+import android.annotation.SuppressLint
 import android.content.Context
 import androidx.compose.foundation.background
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -34,6 +35,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import raf.console.quran7hours.data.QuranCatalog
+import raf.console.quran7hours.ui.Q7HReaderToolbarPlan.ordinaryRows
 import kotlin.math.abs
 
 /** Persisted outside Room so legacy backups of SharedPreferences retain these settings. */
@@ -311,6 +313,7 @@ private fun q7hSectionIcon(section:SheetSection) = when(section) {
 }
 
 /** The compact reader toolbar has no full-width invisible hit target. */
+@SuppressLint("UnusedBoxWithConstraintsScope")
 @Composable
 internal fun Q7HMushafToolbar(readerDark: Boolean, action: @Composable (String) -> Unit) {
     val settings = Q7HBottomNavSettings
@@ -369,6 +372,7 @@ internal fun Q7HMushafToolbar(readerDark: Boolean, action: @Composable (String) 
  * stored independently for 2×4 / scrolling 4×1 / legacy top. A full-width bar
  * intentionally has no drag handle, only the top/bottom setting.
  */
+@SuppressLint("UnusedBoxWithConstraintsScope")
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun Q7HFloatingMushafToolbar(
@@ -402,7 +406,9 @@ internal fun Q7HFloatingMushafToolbar(
         }
     }
     val unrestricted=mode!=Q7HBottomNavSettings.FULL_WIDTH
-    val isBottom=bottomEnabled && (mode!=Q7HBottomNavSettings.FULL_WIDTH || !store.fullWidthTop)
+    // The ordinary toolbar now also starts at the BOTTOM of the Mushaf.
+    // The alternate full-width layout retains its user-selectable top/bottom position.
+    val isBottom=Q7HReaderToolbarPlan.anchorsBottom(bottomEnabled,mode,store.fullWidthTop)
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val canvasW=maxWidth.value
         val canvasH=maxHeight.value
@@ -465,8 +471,20 @@ internal fun Q7HFloatingMushafToolbar(
                     contentColor=if(readerDark) Color.White else Color(0xFF172024),
                     tonalElevation=0.dp,shadowElevation=4.dp) {
                     CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
-                        Row { listOf("contents","theme","layers","bookmark","tajweed","goto","draw")
-                            .forEach { action(it) } }
+                        val rows = Q7HReaderToolbarPlan.ordinaryRows(canvasW)
+                        // 8 full-size actions cannot fit a narrow phone in one row.
+                        // Arrange two accessible rows rather than clipping sideways.
+                        if (rows.size > 1) Column(Modifier.padding(4.dp)) {
+                            rows.forEach { group ->
+                                Row(verticalAlignment=Alignment.CenterVertically) {
+                                    group.forEach { key ->
+                                        Box(Modifier.size(48.dp),contentAlignment=Alignment.Center) { action(key) }
+                                    }
+                                }
+                            }
+                        } else Row(Modifier.padding(horizontal=3.dp, vertical=2.dp)) {
+                            rows.single().forEach { key -> action(key) }
+                        }
                     }
                 }
             }
@@ -543,16 +561,17 @@ internal fun Q7HBottomNavigationSettings() {
         dismissButton={TextButton(onClick={offerTimedNavigation=false}){Text("Не сейчас")}}
     )
     if (!state.enabled) {
-        Text("Верхняя панель Мусхафа",style=MaterialTheme.typography.titleMedium)
-        Text("Во время графических пометок удерживайте отпечаток пальца рядом с кнопками " +
-            "и перемещайте панель вверх или вниз. Галочка сохранит положение.",
+        Text("Обычная нижняя панель Мусхафа",style=MaterialTheme.typography.titleMedium)
+        Text("Кнопка ↑ открывает Тафсир. Панель расположена снизу; при необходимости " +
+            "её можно поднять выше ползунком.",
             style=MaterialTheme.typography.bodySmall)
-        val offset=state.offsetY[Q7HBottomNavSettings.LEGACY_TOP] ?: 0f
-        Text("Вертикальный отступ: ${offset.toInt()} dp",style=MaterialTheme.typography.labelMedium)
-        Slider(value=offset.coerceIn(0f,500f),valueRange=0f..500f,
+        val offset=(state.offsetY[Q7HBottomNavSettings.LEGACY_TOP] ?: 0f)
+            .coerceIn(-500f, 0f)
+        Text("Смещение относительно низа: ${offset.toInt()} dp",style=MaterialTheme.typography.labelMedium)
+        Slider(value=offset,valueRange=-500f..0f,
             onValueChange={state.savePosition(context,Q7HBottomNavSettings.LEGACY_TOP,0f,it)})
         TextButton(onClick={state.savePosition(context,Q7HBottomNavSettings.LEGACY_TOP,0f,0f)}) {
-            Text("Сбросить положение верхней панели")
+            Text("Вернуть панель вниз")
         }
         return
     }

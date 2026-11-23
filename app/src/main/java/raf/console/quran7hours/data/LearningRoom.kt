@@ -56,6 +56,12 @@ data class PageAnnotationEntity(
     val uuid: String
 )
 
+/** Read-only compact projection for the graphic-notes drawer. */
+data class Q7HInkPageSummary(
+    val page: Int,
+    @ColumnInfo(name = "strokes_json") val strokesJson: String
+)
+
 @Entity(tableName = "hafiz_notes", primaryKeys = ["surah", "ayah"], indices = [Index(value = ["uuid"], unique = true)])
 data class HafizNoteEntity(
     val surah: Int, val ayah: Int,
@@ -102,6 +108,8 @@ interface LearningDao {
 
     @Query("SELECT * FROM page_annotations WHERE page=:page LIMIT 1") suspend fun annotation(page: Int): PageAnnotationEntity?
     @Query("SELECT EXISTS(SELECT 1 FROM page_annotations WHERE page=:page AND strokes_json!='[]')") suspend fun hasInk(page: Int): Boolean
+    @Query("SELECT page, strokes_json FROM page_annotations WHERE strokes_json != '[]' ORDER BY page")
+    suspend fun inkPageSummaries(): List<Q7HInkPageSummary>
     @Insert(onConflict = OnConflictStrategy.REPLACE) suspend fun putAnnotation(row: PageAnnotationEntity)
 
     @Query("SELECT * FROM hafiz_notes WHERE surah=:surah AND ayah=:ayah LIMIT 1") suspend fun hafizNote(surah: Int, ayah: Int): HafizNoteEntity?

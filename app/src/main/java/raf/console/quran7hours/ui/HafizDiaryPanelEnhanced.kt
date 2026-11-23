@@ -1,3 +1,5 @@
+@file:OptIn(kotlinx.coroutines.FlowPreview::class)
+
 package raf.console.quran7hours.ui
 
 import androidx.compose.foundation.clickable
@@ -13,6 +15,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -26,6 +29,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.session.MediaController
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.debounce
+import kotlinx.coroutines.flow.distinctUntilChanged
 import raf.console.quran7hours.data.LearningDatabase
 import raf.console.quran7hours.data.TafsirStore
 import raf.console.quran7hours.data.UserPreferences
@@ -98,7 +103,11 @@ internal fun HafizDiaryPanelEnhanced(
                 })
         }
         if (!bottomNavEnabled) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
-            TextButton(onClick={showRangeDialog=true}) { Text("Отрезок аятов") }
+            TextButton(onClick={showRangeDialog=true}) {
+                Icon(Icons.Default.Tune, "Настроить отрезок аятов",Modifier.size(20.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("Отрезок аятов")
+            }
         }
         val prepared = ready
         if (prepared == null) {
@@ -128,8 +137,14 @@ internal fun HafizDiaryPanelEnhanced(
             LaunchedEffect(listState, page) {
                 snapshotFlow {
                     listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-                }.collectLatest { (index, offset) ->
+                }.distinctUntilChanged().debounce(250L).collectLatest { (index, offset) ->
                     prefs.savePanelViewport("hafiz_$page", index, offset)
+                }
+            }
+            DisposableEffect(listState, page) {
+                onDispose {
+                    prefs.savePanelViewport("hafiz_$page", listState.firstVisibleItemIndex,
+                        listState.firstVisibleItemScrollOffset)
                 }
             }
             LazyColumn(
@@ -138,12 +153,17 @@ internal fun HafizDiaryPanelEnhanced(
                 verticalArrangement = Arrangement.spacedBy(10.dp),
                 contentPadding = PaddingValues(top = 14.dp, bottom = 22.dp)
             ) {
-                items(verses, key = { "${it.surah}:${it.ayah}" }) { verse ->
+                items(verses, key = { "${it.surah}:${it.ayah}" }, contentType = { "ayah" }) { verse ->
                     val qpc = prepared.qpc[verse.surah to verse.ayah]
                     val q7hFootnotes = remember(verse.surah, verse.ayah) { Q7HFootnoteNavigator() }
-                    var note by remember(verse.surah, verse.ayah) {
-                        mutableStateOf(db.hafizNote(verse.surah, verse.ayah))
+                    // Never block composition or the LazyColumn scroll to fetch Room.
+                    val storedNote by produceState<String?>(null, db, verse.surah, verse.ayah) {
+                        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            db.hafizNote(verse.surah, verse.ayah)
+                        }
                     }
+                    var editedNote by remember(verse.surah, verse.ayah) { mutableStateOf<String?>(null) }
+                    val note = editedNote ?: storedNote.orEmpty()
                     ElevatedCard(Modifier.fillMaxWidth(), shape = RoundedCornerShape(18.dp)) {
                         Column(
                             Modifier.fillMaxWidth().padding(14.dp),
@@ -190,7 +210,8 @@ internal fun HafizDiaryPanelEnhanced(
                                     "dictionary" -> if (display.showDictionary) {
                                         AyahWordDictionary(verse.surah,verse.ayah,
                                             dictionaries[verse.surah to verse.ayah].orEmpty(),
-                                            display.dictionarySp, false)
+                                            display.dictionarySp, false, translationFontSizeSp=display.dictionaryTranslationSp,
+                                            tajweed=tajweed,qpc=qpc)
                                     }
                                     "translation" -> if (verse.translation.isNotBlank()) {
                                         Q7HFootnoteText(verse.translation,q7hFootnotes,"translation",
@@ -221,7 +242,7 @@ internal fun HafizDiaryPanelEnhanced(
                                     "notes" -> OutlinedTextField(
                                         value = note,
                                         onValueChange = { value ->
-                                            note = value
+                                            editedNote = value
                                             db.saveHafizNote(verse.surah, verse.ayah, value)
                                         },
                                         label = { Text("Мои ошибки, подсказки и замечания") },

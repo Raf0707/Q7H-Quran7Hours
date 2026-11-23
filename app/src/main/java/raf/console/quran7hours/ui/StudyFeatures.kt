@@ -1,8 +1,12 @@
+@file:OptIn(kotlinx.coroutines.FlowPreview::class)
+
 package raf.console.quran7hours.ui
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.os.SystemClock
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlin.math.ceil
@@ -16,10 +20,14 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.items as gridItems
@@ -129,6 +137,14 @@ internal fun LearningBookmarkMenu(
     val configuration = LocalConfiguration.current
     val popupWidth = minOf(configuration.screenWidthDp.dp * 0.90f, 400.dp)
     val popupHeight = minOf(configuration.screenHeightDp.dp * 0.76f, 560.dp)
+    val orderedTypes = remember(types) {
+        types.sortedWith(compareBy<BookmarkType> {
+            if (it.icon == "bookmark") 0 else 1
+        }.thenBy { it.id })
+    }
+    val selectedPageTypes = remember(bookmarks, page) {
+        bookmarks.asSequence().filter { it.page == page }.map { it.typeId }.toSet()
+    }
 
     Popup(
         popupPositionProvider = centerOfWindow,
@@ -150,29 +166,26 @@ internal fun LearningBookmarkMenu(
                 tonalElevation = 5.dp,
                 shadowElevation = 12.dp
             ) {
-                Column(Modifier.verticalScroll(rememberScrollState())) {
-                    Text(
-                        titleOverride ?: "Закладки · страница $page",
-                        style = MaterialTheme.typography.titleSmall,
-                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
-                    )
-                    // The delete action remains first, before the color choices.
-                    // Do not show it when the current page has no bookmarks.
-                    if (showDeleteOverride ?: (selectedTypeIds?.isNotEmpty() == true ||
-                        (selectedTypeIds == null && bookmarks.any { it.page == page }))) {
-                        DropdownMenuItem(
-                            text = { Text("Удалить закладку") },
-                            leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null) },
-                            onClick = onRemove
+                LazyColumn(modifier = Modifier.heightIn(max = popupHeight)) {
+                    item(key = "header") {
+                        Text(
+                            titleOverride ?: "Закладки · страница $page",
+                            style = MaterialTheme.typography.titleSmall,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)
                         )
-                        HorizontalDivider()
                     }
-                    // Sort by kind rather than relying on the old magic index 8.
-                    val orderedTypes = types.sortedWith(compareBy<BookmarkType> {
-                        if (it.icon == "bookmark") 0 else 1
-                    }.thenBy { it.id })
-                    orderedTypes.forEachIndexed { index, type ->
-                        if (index == 0 || orderedTypes[index - 1].icon == "bookmark" && type.icon != "bookmark") {
+                    if (showDeleteOverride ?: ((selectedTypeIds ?: selectedPageTypes).isNotEmpty())) {
+                        item(key = "delete") {
+                            DropdownMenuItem(
+                                text = { Text("Удалить закладку") },
+                                leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null) },
+                                onClick = onRemove
+                            )
+                            HorizontalDivider()
+                        }
+                    }
+                    itemsIndexed(orderedTypes, key = { _, type -> "bookmark-${type.id}" }) { index, type ->
+                        if (index == 0 || (orderedTypes[index - 1].icon == "bookmark" && type.icon != "bookmark")) {
                             if (index > 0) HorizontalDivider()
                             Text(
                                 if (type.icon == "bookmark") "Цветные закладки" else "Функциональные закладки",
@@ -180,7 +193,7 @@ internal fun LearningBookmarkMenu(
                                 modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)
                             )
                         }
-                        val selected = selectedTypeIds?.contains(type.id) ?: bookmarks.any { it.page == page && it.typeId == type.id }
+                        val selected = (selectedTypeIds ?: selectedPageTypes).contains(type.id)
                         Row(
                             modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
                             verticalAlignment = Alignment.CenterVertically
@@ -233,12 +246,14 @@ internal fun LearningBookmarkMenu(
                             Spacer(Modifier.width(6.dp))
                         }
                     }
-                    HorizontalDivider()
-                    DropdownMenuItem(
-                        text = { Text("Своя закладка") },
-                        leadingIcon = { Icon(Icons.Default.AddCircleOutline, contentDescription = null) },
-                        onClick = onCreate
-                    )
+                    item(key = "create") {
+                        HorizontalDivider()
+                        DropdownMenuItem(
+                            text = { Text("Своя закладка") },
+                            leadingIcon = { Icon(Icons.Default.AddCircleOutline, contentDescription = null) },
+                            onClick = onCreate
+                        )
+                    }
                 }
             }
         }
@@ -604,13 +619,19 @@ internal fun HafizDiaryPanel(
             LaunchedEffect(listState, page) {
                 snapshotFlow {
                     listState.firstVisibleItemIndex to listState.firstVisibleItemScrollOffset
-                }.collect { (index, offset) ->
+                }.distinctUntilChanged().debounce(250L).collect { (index, offset) ->
                     prefs.savePanelViewport("hafiz_$page", index, offset)
+                }
+            }
+            DisposableEffect(listState, page) {
+                onDispose {
+                    prefs.savePanelViewport("hafiz_$page", listState.firstVisibleItemIndex,
+                        listState.firstVisibleItemScrollOffset)
                 }
             }
             LazyColumn(state = listState, contentPadding = PaddingValues(bottom = 30.dp),
             verticalArrangement = Arrangement.spacedBy(9.dp)) {
-            items(loaded, key = { "${it.surah}:${it.ayah}" }) { verse ->
+            items(loaded, key = { "${it.surah}:${it.ayah}" }, contentType = { "ayah" }) { verse ->
                 HafizVerseCard(verse, db, prepared?.qpc?.get(verse.surah to verse.ayah), tajweed)
             }
             }
@@ -628,7 +649,14 @@ private fun HafizVerseCard(
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
     val backgroundTap = remember { MutableInteractionSource() }
-    var note by remember(verse.surah, verse.ayah) { mutableStateOf(db.hafizNote(verse.surah, verse.ayah)) }
+    // Scroll composition must not synchronously query Room for every new card.
+    val savedNote by produceState<String?>(null, db, verse.surah, verse.ayah) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            db.hafizNote(verse.surah, verse.ayah)
+        }
+    }
+    var editedNote by remember(verse.surah, verse.ayah) { mutableStateOf<String?>(null) }
+    val note = editedNote ?: savedNote.orEmpty()
     ElevatedCard(Modifier.fillMaxWidth()) {
         Column(Modifier.clickable(interactionSource = backgroundTap, indication = null) {
             focus.clearFocus(); keyboard?.hide()
@@ -645,7 +673,7 @@ private fun HafizVerseCard(
             if (verse.translation.isNotBlank()) Text(verse.translation,
                 style = MaterialTheme.typography.bodyMedium)
             OutlinedTextField(value = note, onValueChange = { next ->
-                note = next
+                editedNote = next
                 // Persist on every edit: closes/crashes do not need a Save button.
                 db.saveHafizNote(verse.surah, verse.ayah, next)
             }, label = { Text("Мои ошибки, подсказки и замечания") },
@@ -690,6 +718,10 @@ internal fun InkPageLayer(
     onSmartTap: (InkPoint) -> Unit,
     onSmartClear: (InkPoint) -> Unit,
     onSmartPlay: (InkPoint) -> Unit = {},
+    onSmartPalette: (InkPoint) -> Unit = {},
+    // Called only when a real third tap supersedes an already committed double.
+    // The reader can roll back an optimistic toggle before the triple action.
+    onDoubleSuperseded: (String) -> Unit = {},
     onTimedGesture: () -> Unit = {},
     onSingleTap: () -> Unit = {},
     onEraserActivate: () -> Unit = {},
@@ -711,6 +743,8 @@ internal fun InkPageLayer(
     val smartCallback=rememberUpdatedState(onSmartTap)
     val clearCallback=rememberUpdatedState(onSmartClear)
     val playCallback=rememberUpdatedState(onSmartPlay)
+    val paletteCallback=rememberUpdatedState(onSmartPalette)
+    val supersedeDoubleCallback=rememberUpdatedState(onDoubleSuperseded)
     val timedCallback=rememberUpdatedState(onTimedGesture)
     val singleCallback=rememberUpdatedState(onSingleTap)
     val eraserCallback=rememberUpdatedState(onEraserActivate)
@@ -774,28 +808,40 @@ internal fun InkPageLayer(
             }
         )
     } else Modifier
-    // Reader and editor use the SAME two gestures. Single tap is reserved for
-    // toolbar visibility in reading mode and cannot be rebound to another action.
-    // The optional extra-timed action is independent and disabled by default.
-    val swapReaderActions = smartPrefs.readerSwapAyahGestures
+    // Reader: DOUBLE commits as soon as the second finger lifts. The third-tap
+    // window is used for recognition only; it does not delay the double action.
+    // A completed triple supersedes the speculative double, via the parent callback.
+    // Drawing mode retains Compose's standard detectors for precise editing.
+    val doubleAction = smartPrefs.readerDoubleAction
+    val tripleAction = smartPrefs.readerTripleAction
+    val longAction = smartPrefs.readerLongAction
     val timedAction = smartPrefs.readerTimedGestureAction
     val timedMs = smartPrefs.readerTimedGestureMs
-    val tapInput = if(editable || readerSmartGestures) Modifier.pointerInput(
+    val tapInput = if (editable || readerSmartGestures) Modifier.pointerInput(
         bitmap, strokes, drawingTool, editable, readerSmartGestures,
-        swapReaderActions, timedAction, timedMs
+        doubleAction, tripleAction, longAction, timedAction, timedMs
     ) {
         var timedJob: Job? = null
         fun imagePoint(offset: Offset): InkPoint? {
-            val fit=min(size.width/bitmap.width.toFloat(),size.height/bitmap.height.toFloat())
-            val w=bitmap.width*fit;val h=bitmap.height*fit
-            val l=(size.width-w)/2f;val t=(size.height-h)/2f
-            if(offset.x !in l..(l+w) || offset.y !in t..(t+h)) return null
+            val fit = min(size.width / bitmap.width.toFloat(), size.height / bitmap.height.toFloat())
+            val w = bitmap.width * fit; val h = bitmap.height * fit
+            val l = (size.width-w)/2f; val t = (size.height-h)/2f
+            if (offset.x !in l..(l+w) || offset.y !in t..(t+h)) return null
             return InkPoint(((offset.x-l)/w).coerceIn(0f,1f), ((offset.y-t)/h).coerceIn(0f,1f))
         }
+        fun runAction(action: String, offset: Offset) {
+            imagePoint(offset)?.let { point ->
+                when (action) {
+                    "toggle" -> smartCallback.value(point)
+                    "play" -> playCallback.value(point)
+                    "palette" -> paletteCallback.value(point)
+                }
+            }
+        }
         fun editTap(offset: Offset) {
-            val point=imagePoint(offset)?:return
-            when(drawingTool) {
-                "text" -> {textEntry="";textPosition=point}
+            val point=imagePoint(offset) ?: return
+            when (drawingTool) {
+                "text" -> { textEntry="";textPosition=point }
                 "eraser" -> {
                     val hit=strokes.indexOfLast {
                         q7hInkEraseHit(it,point,bitmap.width.toFloat()/bitmap.height,true)
@@ -806,51 +852,88 @@ internal fun InkPageLayer(
                 else -> {strokes.add(InkStroke(drawingTool,inkColor,width,listOf(point)));current.value()}
             }
         }
-        detectTapGestures(
-            onPress={
-                try { tryAwaitRelease() } finally {
-                    timedJob?.cancel();timedJob=null;countdown=null
-                }
-            },
-            onTap={offset->
-                if(!editable) {
-                    if(readerEraser) imagePoint(offset)?.let {p->
-                        val hit=strokes.indexOfLast {
-                            q7hInkEraseHit(it,p,bitmap.width.toFloat()/bitmap.height,true)
-                        }
-                        if(hit>=0){strokes.removeAt(hit);current.value()}
-                    }
-                    singleCallback.value()
-                } else editTap(offset)
-            },
-            onDoubleTap={offset: Offset ->
-                imagePoint(offset)?.let { point ->
-                    if(swapReaderActions) playCallback.value(point)
-                    else smartCallback.value(point)
-                }
-            },
-            onLongPress={offset ->
-                imagePoint(offset)?.let { point ->
-                    if(swapReaderActions) smartCallback.value(point)
-                    else playCallback.value(point)
-                    if(timedAction!="off") {
-                        timedJob?.cancel()
-                        timedJob=gestureScope.launch {
-                            val began=SystemClock.uptimeMillis()
-                            while(true) {
-                                val fraction=(1f-(SystemClock.uptimeMillis()-began).toFloat()/timedMs)
-                                    .coerceIn(0f,1f)
-                                countdown=Countdown(offset.x,offset.y,fraction,timedMs/1000f)
-                                if(fraction<=0f) break
-                                delay(40L)
-                            }
-                            countdown=null
-                            timedCallback.value()
-                        }
-                    }
-                }
+        if (editable) {
+            // detectTapGestures postpones onTap whenever onDoubleTap is supplied.
+            // Drawing tools need instant point placement at the first release.
+            // Keep double-tap semantics for the actual smart-marker tool only.
+            if (drawingTool == "smart_marker") {
+                detectTapGestures(
+                    onDoubleTap = { runAction(doubleAction, it) },
+                    onLongPress = { runAction(longAction, it) }
+                )
+            } else {
+                detectTapGestures(
+                    onTap = { editTap(it) },
+                    onLongPress = { runAction(longAction, it) }
+                )
             }
-        )
+        } else {
+            awaitEachGesture {
+                val first = awaitFirstDown(requireUnconsumed=false)
+                val longTimeout = viewConfiguration.longPressTimeoutMillis.toLong()
+                // AwaitPointerEventScope has its own timeout API; kotlinx.coroutines.withTimeoutOrNull
+                // cannot call restricted pointer-suspending functions from its CoroutineScope lambda.
+                val firstUp = withTimeoutOrNull(longTimeout) { waitForUpOrCancellation() }
+                if (firstUp == null) {
+                    // Canceled by scrolling/movement? In that case do not invoke long press.
+                    if (SystemClock.uptimeMillis() - first.uptimeMillis >= longTimeout &&
+                        currentEvent.changes.any { it.pressed && !it.isConsumed }) {
+                        runAction(longAction, first.position)
+                        if (timedAction != "off") {
+                            timedJob?.cancel()
+                            timedJob=gestureScope.launch {
+                                val began=SystemClock.uptimeMillis()
+                                while (true) {
+                                    val fraction=(1f-(SystemClock.uptimeMillis()-began).toFloat()/timedMs)
+                                        .coerceIn(0f,1f)
+                                    countdown=Countdown(first.position.x,first.position.y,fraction,timedMs/1000f)
+                                    if (fraction <= 0f) break
+                                    delay(40L)
+                                }
+                                countdown=null
+                                timedCallback.value()
+                            }
+                        }
+                        waitForUpOrCancellation()
+                    }
+                } else {
+                    // The single-tap toolbar must react at the FIRST finger-up.
+                    // A second down supersedes this provisional UI toggle immediately.
+                    // Eraser is intentionally not speculative (deleting ink is irreversible).
+                    val immediateSingle = !readerEraser
+                    if (immediateSingle) singleCallback.value()
+                    val second = withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis.toLong()) {
+                        awaitFirstDown(requireUnconsumed=false)
+                    }
+                    if (second == null) {
+                        if(readerEraser) imagePoint(first.position)?.let {p->
+                            val hit=strokes.indexOfLast { q7hInkEraseHit(it,p,bitmap.width.toFloat()/bitmap.height,true) }
+                            if(hit>=0){strokes.removeAt(hit);current.value()}
+                        }
+                        if (!immediateSingle) singleCallback.value()
+                    } else {
+                        if (immediateSingle) singleCallback.value()
+                        val secondUp=withTimeoutOrNull(longTimeout) { waitForUpOrCancellation() }
+                        if (secondUp != null) {
+                            // Immediate feedback at the SECOND release, including haptics and UI.
+                            // Unlike patch9/10 we never wait for the third tap before this action.
+                            runAction(doubleAction, second.position)
+                            val third=withTimeoutOrNull(viewConfiguration.doubleTapTimeoutMillis.toLong()) {
+                                awaitFirstDown(requireUnconsumed=false)
+                            }
+                            if (third != null &&
+                                withTimeoutOrNull(longTimeout) { waitForUpOrCancellation() } != null) {
+                                // Revert optimistic state only for a valid, completed third tap.
+                                // This makes a triple tap a distinct action rather than double + triple.
+                                supersedeDoubleCallback.value(doubleAction)
+                                runAction(tripleAction, third.position)
+                            }
+                        }
+                    }
+                }
+                timedJob?.cancel();timedJob=null;countdown=null
+            }
+        }
     } else Modifier
     BoxWithConstraints(modifier.fillMaxSize()) {
     Canvas(Modifier.fillMaxSize().then(drawInput).then(tapInput)) {
@@ -1117,6 +1200,8 @@ internal fun InkToolbar(
     onVerticalDrag: (Float) -> Unit,
     onHorizontalDrag: (Float) -> Unit,
     onDragFinished: () -> Unit,
+    onResetPosition: () -> Unit,
+    onClose: () -> Unit,
     state: String,
     collapsedSlider: Boolean,
     collapsedTools: Boolean,
@@ -1177,26 +1262,31 @@ internal fun InkToolbar(
         }
     }
     if(state=="square") {
-        Surface(modifier=modifier.size(54.dp),shape=RoundedCornerShape(13.dp),
+        Surface(modifier=modifier.width(116.dp).height(90.dp),
+            shape=RoundedCornerShape(13.dp),
             color=MaterialTheme.colorScheme.surface,tonalElevation=8.dp,shadowElevation=4.dp) {
-            Box(Modifier.fillMaxSize()
-                .pointerInput(Unit) {
-                    detectDragGestures(
-                        onDragCancel=onDragFinished,onDragEnd=onDragFinished
-                    ) { change, drag ->
-                        change.consume()
-                        onVerticalDrag(with(density){ drag.y.toDp().value })
-                        onHorizontalDrag(with(density){ drag.x.toDp().value })
+            Column(Modifier.fillMaxSize().padding(3.dp),
+                horizontalAlignment=Alignment.CenterHorizontally) {
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    IconButton(onClick=onResetPosition,modifier=Modifier.size(32.dp)) {
+                        Icon(Icons.Default.RestartAlt,"Вернуть палитру",Modifier.size(19.dp))
+                    }
+                    IconButton(onClick=onClose,modifier=Modifier.size(32.dp)) {
+                        Icon(Icons.Default.Close,"Закрыть палитру",Modifier.size(19.dp))
+                    }
+                    Box(Modifier.size(38.dp).then(gripDrag),contentAlignment=Alignment.Center) {
+                        Icon(Icons.Default.DragHandle,"Переместить палитру",Modifier.size(27.dp))
                     }
                 }
-                .clickable(onClick=onMinimize),contentAlignment=Alignment.Center) {
-                Icon(Icons.Default.OpenInFull,"Развернуть графическую панель")
+                IconButton(onClick=onMinimize,modifier=Modifier.size(44.dp)) {
+                    Icon(Icons.Default.OpenInFull,"Развернуть графическую палитру")
+                }
             }
         }
         return
     }
     Surface(modifier=modifier.heightIn(max=maxPanelHeight)
-            .then(freeAreaDrag).then(freeAreaTapGestures),
+            .then(freeAreaTapGestures),
         shape=RoundedCornerShape(18.dp),
         color=MaterialTheme.colorScheme.surface,
         contentColor=onSurface, tonalElevation=8.dp, shadowElevation=4.dp
@@ -1207,13 +1297,19 @@ internal fun InkToolbar(
             Row(Modifier.fillMaxWidth().height(30.dp),
                 verticalAlignment=Alignment.CenterVertically,
                 horizontalArrangement=Arrangement.SpaceBetween) {
-                Box(Modifier.weight(1f).fillMaxHeight().then(gripDrag),
-                    contentAlignment=Alignment.Center) {
-                    Icon(Icons.Default.DragHandle,"Перетащить палитру (верхний захват)",
-                        modifier=Modifier.size(30.dp),tint=onSurface)
-                }
+                Spacer(Modifier.weight(1f))
                 IconButton(onClick=onMinimize, modifier=Modifier.size(30.dp)) {
                     Icon(Icons.Default.CloseFullscreen,"Свернуть до квадрата",Modifier.size(19.dp))
+                }
+                IconButton(onClick=onResetPosition, modifier=Modifier.size(30.dp)) {
+                    Icon(Icons.Default.RestartAlt,"Вернуть палитру на исходную позицию",Modifier.size(19.dp))
+                }
+                IconButton(onClick=onClose, modifier=Modifier.size(30.dp)) {
+                    Icon(Icons.Default.Close,"Закрыть палитру с сохранением",Modifier.size(19.dp))
+                }
+                Box(Modifier.size(34.dp).then(gripDrag),contentAlignment=Alignment.Center) {
+                    Icon(Icons.Default.DragHandle,"Перетащить палитру (верхний захват)",
+                        modifier=Modifier.size(28.dp),tint=onSurface)
                 }
             }
             Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.Center,
@@ -1255,10 +1351,11 @@ internal fun InkToolbar(
                         }
                         DropdownMenu(expanded=openInfo,onDismissRequest={openInfo=false},
                             modifier=Modifier.widthIn(min=260.dp,max=320.dp)) {
-                            Text("Дважды коснитесь аята, чтобы выделить его; повторное двойное " +
-                                "касание снимает выделение. Долгое касание воспроизводит аят " +
-                                "в общем плеере Тафсира. Два действия можно поменять местами " +
-                                "в настройках. Дополнительные жесты с таймером необязательны.",
+                            Text("По умолчанию: двойное касание выделяет или снимает выделение, " +
+                                "тройное касание открывает палитру выделенного аята для смены цвета, " +
+                                "долгое нажатие воспроизводит аят. Любое из трёх действий можно " +
+                                "назначить отдельному жесту в настройках. Одиночное касание " +
+                                "показывает или скрывает основные элементы навигации.",
                                 modifier=Modifier.padding(14.dp),style=MaterialTheme.typography.bodySmall)
                             TextButton(onClick={openInfo=false},modifier=Modifier.align(Alignment.End)) {
                                 Text("Закрыть")
@@ -1276,8 +1373,7 @@ internal fun InkToolbar(
                 Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                     verticalAlignment=Alignment.CenterVertically) {
                     orderedTools.filterNot { it == "smart_marker" }.forEach { id ->
-                        IconToggleButton(checked=tool==id,onCheckedChange={onTool(id)},
-                            modifier=Modifier.size(43.dp)) {
+                        IconButton(onClick={onTool(id)},modifier=Modifier.size(43.dp)) {
                             Q7HInkToolIcon(id,Q7HInkToolLabels.names[id]?:id,
                                 if(tool==id)MaterialTheme.colorScheme.primary else onSurface)
                         }

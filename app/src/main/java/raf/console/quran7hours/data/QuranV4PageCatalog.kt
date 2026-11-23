@@ -6,7 +6,7 @@ import raf.console.quran7hours.data.QuranNavigationIndex.Ref
 
 /** V4-only navigation: source of truth is assets/quran/qpc-v4/verse_page_index_q7h.json. */
 class QuranV4PageCatalog(context: Context) {
-    private val root: JSONObject = context.applicationContext.assets.open(
+    private val root: JSONObject = Q7HAssetIO.open(context.applicationContext, 
         "quran/qpc-v4/verse_page_index_q7h.json"
     ).bufferedReader(Charsets.UTF_8).use { JSONObject(it.readText()) }
     private val surahCounts = root.getJSONArray("surah_counts")

@@ -11,7 +11,14 @@ class UserPreferences(context: Context) {
     private val legacyPage = context.getSharedPreferences("LastPagePrefs", Context.MODE_PRIVATE)
     var lastPage: Int
         get() = p.getInt("page", legacyPage.getInt("last_page_key", 0) + 1).coerceIn(1, 604)
-        set(value) { p.edit().putInt("page", value.coerceIn(1, 604)).apply(); legacyPage.edit().putInt("last_page_key", value - 1).apply() }
+        set(value) {
+            val next = value.coerceIn(1, 604)
+            // Paging is a hot path: SharedPreferences.commit() blocks the UI
+            // for disk fsync. apply() updates memory immediately and schedules IO.
+            if (p.getInt("page", 0) != next) p.edit().putInt("page", next).apply()
+            if (legacyPage.getInt("last_page_key", -1) != next - 1)
+                legacyPage.edit().putInt("last_page_key", next - 1).apply()
+        }
     var nightMode: String
         get() = p.getString("nightMode", "system") ?: "system"
         set(value) = p.edit().putString("nightMode", value).apply()
@@ -99,6 +106,24 @@ class UserPreferences(context: Context) {
             "smart_marker", "pen_ruler", "pen", "cover", "text", "box", "eraser"
         )
     }
+    /** The default color for new smart ayah highlights, independent of playback. */
+    var inkSmartDefaultColor: Long
+        get() = (p.getLong("smart_default_color_v17", 0xFF999999L) and 0xFFFFFFL) or 0xFF000000L
+        set(value) {
+            p.edit().putLong("smart_default_color_v17", (value and 0xFFFFFFL) or 0xFF000000L).apply()
+            touchSmartSettings()
+        }
+    var inkSmartCustomColor: Long
+        get() = (p.getLong("smart_custom_color_v17", 0xFF999999L) and 0xFFFFFFL) or 0xFF000000L
+        set(value) {
+            p.edit().putLong("smart_custom_color_v17", (value and 0xFFFFFFL) or 0xFF000000L).apply()
+            touchSmartSettings()
+        }
+    /** Normalized Y of the ayah shortcut palette; X is always fixed to center. */
+    var readerQuickPaletteY: Float
+        get() = p.getFloat("reader_palette_y_v17", .76f)
+            .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: .76f
+        set(value) { p.edit().putFloat("reader_palette_y_v17", value.coerceIn(0f, 1f)).apply() }
     var inkDefaultTool: String
         get() = p.getString("ink_default_tool_v2", "marker")?.takeIf { it in INK_TOOLS } ?: "marker"
         set(value) { if (value in INK_TOOLS) p.edit().putString("ink_default_tool_v2",value).apply() }
@@ -155,6 +180,27 @@ class UserPreferences(context: Context) {
         get() = p.getBoolean("ink_hold_eraser_v9", false)
         set(value) { p.edit().putBoolean("ink_hold_eraser_v9",value).apply(); touchSmartSettings() }
 
+    /** Tap bindings in q7h_compose.xml. The first two retain the legacy swap choice
+     * until explicitly changed, so imports of older backup ZIPs behave identically. */
+    private val readerActions = setOf("toggle", "play", "palette")
+    var readerDoubleAction: String
+        get() = p.getString("reader_double_action_v15", null)
+            ?.takeIf { it in readerActions } ?: if (readerSwapAyahGestures) "play" else "toggle"
+        set(value) { if (value in readerActions) {
+            p.edit().putString("reader_double_action_v15",value).apply(); touchSmartSettings()
+        } }
+    var readerTripleAction: String
+        get() = p.getString("reader_triple_action_v15", "palette")
+            ?.takeIf { it in readerActions } ?: "palette"
+        set(value) { if (value in readerActions) {
+            p.edit().putString("reader_triple_action_v15",value).apply(); touchSmartSettings()
+        } }
+    var readerLongAction: String
+        get() = p.getString("reader_long_action_v15",null)
+            ?.takeIf { it in readerActions } ?: if (readerSwapAyahGestures) "toggle" else "play"
+        set(value) { if (value in readerActions) {
+            p.edit().putString("reader_long_action_v15",value).apply(); touchSmartSettings()
+        } }
     /** Reader gestures have exactly two assignable actions. Single tap is NEVER reassigned. */
     var readerSwapAyahGestures: Boolean
         get() = p.getBoolean("reader_swap_ayah_gestures_v10", false)

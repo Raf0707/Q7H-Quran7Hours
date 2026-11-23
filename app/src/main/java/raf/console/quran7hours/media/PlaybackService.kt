@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import raf.console.quran7hours.data.QuranCatalog
 import raf.console.quran7hours.data.TimingCatalog
+import raf.console.quran7hours.data.AssetPackManager
 
 /** Independent Hadr, Tafsir and Hafiz players with three sessions; output stays mutually exclusive. */
 @UnstableApi
@@ -224,7 +225,15 @@ class PlaybackService : MediaSessionService() {
         val now = android.os.SystemClock.elapsedRealtime()
         if (!force && lastSavedMs >= 0 &&
             kotlin.math.abs(lastSavedMs - position) < 800L && now - lastSavedRealtime < 1_000L) return
-        if (hadrPrefs.edit().putLong("hadrPositionMs", position).commit()) {
+        val editor = hadrPrefs.edit().putLong("hadrPositionMs", position)
+        // Called every second during Hadr playback. Synchronous commit() used
+        // to fsync on Media3's control thread, competing with UI frames. Keep
+        // durable commit for pause/stop/seek, use asynchronous apply while playing.
+        if (!force) {
+            editor.apply()
+            lastSavedMs = position
+            lastSavedRealtime = now
+        } else if (editor.commit()) {
             lastSavedMs = position
             lastSavedRealtime = now
         } else Log.w("Q7H-Hadr", "Failed to commit listening position")
@@ -232,7 +241,7 @@ class PlaybackService : MediaSessionService() {
 
     private fun restoreHadrOnLaunch() {
         val exists = runCatching {
-            assets.openFd("quran/quran_7_hours.mp3").use { it.length > 10_000_000L }
+            AssetPackManager.audioFile(this).let { it.isFile && it.length() > 10_000_000L }
         }.getOrDefault(false)
         if (!exists) {
             Log.e("Q7H-Hadr", "Local MP3 missing/compressed: quran/quran_7_hours.mp3")
@@ -245,7 +254,7 @@ class PlaybackService : MediaSessionService() {
         try {
             hadr.setMediaItem(
                 MediaItem.Builder().setMediaId("hadr")
-                    .setUri(Uri.parse("asset:///quran/quran_7_hours.mp3")).build(), saved
+                    .setUri(Uri.fromFile(AssetPackManager.audioFile(this))).build(), saved
             )
             hadr.playWhenReady = false
             hadr.prepare()

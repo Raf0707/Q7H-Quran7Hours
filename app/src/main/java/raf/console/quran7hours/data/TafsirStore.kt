@@ -37,7 +37,7 @@ class TafsirStore(private val context: Context) {
         synchronized(introCache) { introCache[number] }?.let { return@withContext it }
         val path = "tafsir_azan_ru/${number.toString().padStart(3, '0')}.json"
         val result = try {
-            val raw = context.assets.open(path).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val raw = Q7HAssetIO.open(context, path).bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = try { JSONTokener(raw).nextValue() as JSONObject }
                 catch (first: Exception) {
                     JSONTokener(repairLegacyJsonSyntax(raw)).nextValue() as JSONObject
@@ -71,7 +71,7 @@ class TafsirStore(private val context: Context) {
         synchronized(cache) { cache[number] }?.let { return@withContext it }
         val file = "tafsir_azan_ru/${number.toString().padStart(3, '0')}.json"
         val parsed = try {
-            val text = context.assets.open(file).bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val text = Q7HAssetIO.open(context, file).bufferedReader(Charsets.UTF_8).use { it.readText() }
             val result = try {
                 parsePage(JSONTokener(text).nextValue())
             } catch (first: Exception) {

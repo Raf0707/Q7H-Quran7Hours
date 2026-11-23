@@ -42,18 +42,22 @@ internal data class TafsirDisplayOptions(
     val showTranslation: Boolean = true,
     val showTafsir: Boolean = true,
     val arabicSp: Float = 29f,
-    val dictionarySp: Float = 19f,
+    val dictionarySp: Float = 26f,
+    val dictionaryTranslationSp: Float = 18f,
+    val dictionaryLinked: Boolean = true,
     val translationSp: Float = 16f,
     val tafsirSp: Float = 14f,
     val blockOrder: List<String> = Q7H_TAFSIR_ORDER
 )
 
 internal data class HafizDisplayOptions(
-    val showAudio: Boolean = false,
+    val showAudio: Boolean = true,
     val showDictionary: Boolean = false,
     val showTafsir: Boolean = false,
     val arabicSp: Float = 29f,
-    val dictionarySp: Float = 19f,
+    val dictionarySp: Float = 26f,
+    val dictionaryTranslationSp: Float = 18f,
+    val dictionaryLinked: Boolean = true,
     val translationSp: Float = 16f,
     val tafsirSp: Float = 14f,
     val blockOrder: List<String> = Q7H_HAFIZ_ORDER
@@ -67,7 +71,9 @@ internal class TafsirDisplayPreferences(context: Context) {
         showTranslation = prefs.getBoolean("translation", true),
         showTafsir = prefs.getBoolean("tafsir", true),
         arabicSp = prefs.getFloat("arabic_sp", 29f).coerceIn(18f, 48f),
-        dictionarySp = prefs.getFloat("dictionary_sp", 19f).coerceIn(12f, 32f),
+        dictionarySp = prefs.getFloat("dictionary_sp", 26f).coerceIn(18f, 42f),
+        dictionaryTranslationSp = prefs.getFloat("dictionary_translation_sp_v15", 18f).coerceIn(13f, 30f),
+        dictionaryLinked = prefs.getBoolean("dictionary_linked_v15", true),
         translationSp = prefs.getFloat("translation_sp", 16f).coerceIn(11f, 30f),
         tafsirSp = prefs.getFloat("tafsir_sp", 14f).coerceIn(11f, 30f),
         blockOrder = q7hOrder(prefs.getString("block_order", null), Q7H_TAFSIR_ORDER)
@@ -84,6 +90,8 @@ internal class TafsirDisplayPreferences(context: Context) {
             .putBoolean("tafsir", v.showTafsir)
             .putFloat("arabic_sp", v.arabicSp)
             .putFloat("dictionary_sp", v.dictionarySp)
+            .putFloat("dictionary_translation_sp_v15", v.dictionaryTranslationSp)
+            .putBoolean("dictionary_linked_v15", v.dictionaryLinked)
             .putFloat("translation_sp", v.translationSp)
             .putFloat("tafsir_sp", v.tafsirSp)
             .putString("block_order", v.blockOrder.joinToString(",")).apply()
@@ -91,17 +99,20 @@ internal class TafsirDisplayPreferences(context: Context) {
     fun reset() { prefs.edit().clear().apply(); value = TafsirDisplayOptions() }
     fun copyFontsFrom(diary: HafizDisplayOptions) = change { it.copy(
         arabicSp = diary.arabicSp, dictionarySp = diary.dictionarySp,
+        dictionaryTranslationSp = diary.dictionaryTranslationSp, dictionaryLinked = diary.dictionaryLinked,
         translationSp = diary.translationSp, tafsirSp = diary.tafsirSp) }
 }
 
 internal class HafizDisplayPreferences(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences("q7h_hafiz_display", Context.MODE_PRIVATE)
     private fun read() = HafizDisplayOptions(
-        showAudio = prefs.getBoolean("audio", false),
+        showAudio = prefs.getBoolean("audio", true),
         showDictionary = prefs.getBoolean("dictionary", false),
         showTafsir = prefs.getBoolean("tafsir", false),
         arabicSp = prefs.getFloat("arabic_sp", 29f).coerceIn(18f, 48f),
-        dictionarySp = prefs.getFloat("dictionary_sp", 19f).coerceIn(12f, 32f),
+        dictionarySp = prefs.getFloat("dictionary_sp", 26f).coerceIn(18f, 42f),
+        dictionaryTranslationSp = prefs.getFloat("dictionary_translation_sp_v15", 18f).coerceIn(13f, 30f),
+        dictionaryLinked = prefs.getBoolean("dictionary_linked_v15", true),
         translationSp = prefs.getFloat("translation_sp", 16f).coerceIn(11f, 30f),
         tafsirSp = prefs.getFloat("tafsir_sp", 14f).coerceIn(11f, 30f),
         blockOrder = q7hOrder(prefs.getString("block_order", null), Q7H_HAFIZ_ORDER)
@@ -116,6 +127,8 @@ internal class HafizDisplayPreferences(context: Context) {
             .putBoolean("tafsir", v.showTafsir)
             .putFloat("arabic_sp", v.arabicSp)
             .putFloat("dictionary_sp", v.dictionarySp)
+            .putFloat("dictionary_translation_sp_v15", v.dictionaryTranslationSp)
+            .putBoolean("dictionary_linked_v15", v.dictionaryLinked)
             .putFloat("translation_sp", v.translationSp)
             .putFloat("tafsir_sp", v.tafsirSp)
             .putString("block_order", v.blockOrder.joinToString(",")).apply()
@@ -123,6 +136,7 @@ internal class HafizDisplayPreferences(context: Context) {
     fun reset() { prefs.edit().clear().apply(); value = HafizDisplayOptions() }
     fun copyFontsFrom(tafsir: TafsirDisplayOptions) = change { it.copy(
         arabicSp = tafsir.arabicSp, dictionarySp = tafsir.dictionarySp,
+        dictionaryTranslationSp = tafsir.dictionaryTranslationSp, dictionaryLinked = tafsir.dictionaryLinked,
         translationSp = tafsir.translationSp, tafsirSp = tafsir.tafsirSp) }
 }
 
@@ -267,7 +281,18 @@ internal fun Q7HReadingSettingsSection(tafsir:TafsirDisplayPreferences, diary:Ha
         Q7HCheckbox("Тафсир (только с переводом)",t.showTafsir,t.showTranslation){tafsir.change { o->o.copy(showTafsir=it) }}
         Q7HOrderEditor(t.blockOrder){ order->tafsir.change{it.copy(blockOrder=order)} }
         Q7HFontSlider("Арабский",Q7HSliderKeys.TAFSIR_ARABIC,t.arabicSp,18f,48f,{tafsir.change{it.copy(arabicSp=29f)}}){x->tafsir.change{it.copy(arabicSp=x)}}
-        Q7HFontSlider("Словарь",Q7HSliderKeys.TAFSIR_DICTIONARY,t.dictionarySp,12f,32f,{tafsir.change{it.copy(dictionarySp=19f)}}){x->tafsir.change{it.copy(dictionarySp=x)}}
+        Text("Словарь · арабские слова и перевод",style=MaterialTheme.typography.titleSmall)
+        Q7HFontSlider("Арабский текст словаря",Q7HSliderKeys.TAFSIR_DICTIONARY,t.dictionarySp,18f,42f,
+            {tafsir.change{it.copy(dictionarySp=26f,dictionaryTranslationSp=if(it.dictionaryLinked)18f else it.dictionaryTranslationSp)}}) { x ->
+            tafsir.change{it.copy(dictionarySp=x,dictionaryTranslationSp=if(it.dictionaryLinked)(x*.69f).coerceIn(13f,30f) else it.dictionaryTranslationSp)}
+        }
+        Q7HFontSlider("Перевод словаря",Q7HSliderKeys.TAFSIR_DICTIONARY,t.dictionaryTranslationSp,13f,30f,
+            {tafsir.change{it.copy(dictionaryTranslationSp=18f)}}) { x ->
+            tafsir.change{it.copy(dictionaryTranslationSp=x,dictionaryLinked=false)}
+        }
+        Q7HCheckbox("Пропорционально изменять размеры",t.dictionaryLinked) { linked ->
+            tafsir.change{it.copy(dictionaryLinked=linked,dictionaryTranslationSp=if(linked)(it.dictionarySp*.69f).coerceIn(13f,30f) else it.dictionaryTranslationSp)}
+        }
         Q7HFontSlider("Перевод",Q7HSliderKeys.TAFSIR_TRANSLATION,t.translationSp,11f,30f,{tafsir.change{it.copy(translationSp=16f)}}){x->tafsir.change{it.copy(translationSp=x)}}
         Q7HFontSlider("Толкование",Q7HSliderKeys.TAFSIR_TAFSIR,t.tafsirSp,11f,30f,{tafsir.change{it.copy(tafsirSp=14f)}}){x->tafsir.change{it.copy(tafsirSp=x)}}
         OutlinedButton(onClick={tafsir.copyFontsFrom(diary.value)},modifier=Modifier.fillMaxWidth()) {Text("Скопировать шрифты из Дневника хафиза")}
@@ -283,7 +308,18 @@ internal fun Q7HReadingSettingsSection(tafsir:TafsirDisplayPreferences, diary:Ha
         Q7HCheckbox("Тафсир",h.showTafsir){diary.change {o->o.copy(showTafsir=it)}}
         Q7HOrderEditor(h.blockOrder){ order->diary.change{it.copy(blockOrder=order)} }
         Q7HFontSlider("Арабский",Q7HSliderKeys.HAFIZ_ARABIC,h.arabicSp,18f,48f,{diary.change{it.copy(arabicSp=29f)}}){x->diary.change{it.copy(arabicSp=x)}}
-        Q7HFontSlider("Словарь",Q7HSliderKeys.HAFIZ_DICTIONARY,h.dictionarySp,12f,32f,{diary.change{it.copy(dictionarySp=19f)}}){x->diary.change{it.copy(dictionarySp=x)}}
+        Text("Словарь · арабские слова и перевод",style=MaterialTheme.typography.titleSmall)
+        Q7HFontSlider("Арабский текст словаря",Q7HSliderKeys.HAFIZ_DICTIONARY,h.dictionarySp,18f,42f,
+            {diary.change{it.copy(dictionarySp=26f,dictionaryTranslationSp=if(it.dictionaryLinked)18f else it.dictionaryTranslationSp)}}) { x ->
+            diary.change{it.copy(dictionarySp=x,dictionaryTranslationSp=if(it.dictionaryLinked)(x*.69f).coerceIn(13f,30f) else it.dictionaryTranslationSp)}
+        }
+        Q7HFontSlider("Перевод словаря",Q7HSliderKeys.HAFIZ_DICTIONARY,h.dictionaryTranslationSp,13f,30f,
+            {diary.change{it.copy(dictionaryTranslationSp=18f)}}) { x ->
+            diary.change{it.copy(dictionaryTranslationSp=x,dictionaryLinked=false)}
+        }
+        Q7HCheckbox("Пропорционально изменять размеры",h.dictionaryLinked) { linked ->
+            diary.change{it.copy(dictionaryLinked=linked,dictionaryTranslationSp=if(linked)(it.dictionarySp*.69f).coerceIn(13f,30f) else it.dictionaryTranslationSp)}
+        }
         Q7HFontSlider("Перевод",Q7HSliderKeys.HAFIZ_TRANSLATION,h.translationSp,11f,30f,{diary.change{it.copy(translationSp=16f)}}){x->diary.change{it.copy(translationSp=x)}}
         Q7HFontSlider("Толкование",Q7HSliderKeys.HAFIZ_TAFSIR,h.tafsirSp,11f,30f,{diary.change{it.copy(tafsirSp=14f)}}){x->diary.change{it.copy(tafsirSp=x)}}
         OutlinedButton(onClick={diary.copyFontsFrom(tafsir.value)},modifier=Modifier.fillMaxWidth()){Text("Скопировать шрифты из Тафсира")}

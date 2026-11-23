@@ -36,7 +36,11 @@ fun IstiazaBasmalaCard(
     playing: PrefacePart? = null
 ) {
     val context = LocalContext.current
-    val article = remember(context) { OfflinePrefaceArticle.read(context) }
+    val article by produceState<OfflinePrefaceArticle?>(null, context.applicationContext) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+            OfflinePrefaceArticle.read(context.applicationContext)
+        }
+    }
     val footnoteNavigator = remember(article) { Q7HFootnoteNavigator() }
     var expanded by rememberSaveable { mutableStateOf(true) }
     ElevatedCard(
@@ -101,7 +105,7 @@ fun IstiazaBasmalaCard(
                         color = MaterialTheme.colorScheme.error
                     )
                 } else {
-                    article.blocks.forEachIndexed { index, block ->
+                    article!!.blocks.forEachIndexed { index, block ->
                         key(index) {
                             OfflinePrefaceBlock(
                                 block = block,
@@ -123,7 +127,7 @@ private class OfflinePrefaceArticle(val blocks: List<Block>) {
     data class Block(val type: String, val text: String)
     companion object {
         fun read(context: Context): OfflinePrefaceArticle? = runCatching {
-            val raw = context.assets.open("tafsir_azan_ru/istiaza_basmala.json")
+            val raw = raf.console.quran7hours.data.Q7HAssetIO.open(context, "tafsir_azan_ru/istiaza_basmala.json")
                 .bufferedReader(Charsets.UTF_8).use { it.readText() }
             val root = JSONObject(raw)
             val array = root.getJSONArray("blocks")

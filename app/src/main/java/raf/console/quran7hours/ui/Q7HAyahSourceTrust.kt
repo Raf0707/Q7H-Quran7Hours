@@ -49,8 +49,8 @@ internal object Q7HAyahSourceTrust {
     private fun load(context: Context): Tables? {
         tables?.let { return it }
         val result = runCatching {
-            val hashes = context.applicationContext.assets.open(HASHES).use { it.readBytes() }
-            val shifts = context.applicationContext.assets.open(SHIFTS).use { it.readBytes() }
+            val hashes = raf.console.quran7hours.data.Q7HAssetIO.open(context.applicationContext, HASHES).use { it.readBytes() }
+            val shifts = raf.console.quran7hours.data.Q7HAssetIO.open(context.applicationContext, SHIFTS).use { it.readBytes() }
             if (!checked(hashes,"Q7S2",HASH_BYTES) || !checked(shifts,"Q7A1",SHIFT_BYTES))
                 return@runCatching null
             Tables(hashes,shifts)

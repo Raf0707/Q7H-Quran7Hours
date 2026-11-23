@@ -24,7 +24,12 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.LayoutDirection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.flow.first
+import android.content.Context
+import java.util.concurrent.ConcurrentHashMap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -49,6 +54,22 @@ private data class NavNode(
     val caption: String = ""
 ) {
     val key: String get() = "${kind.name}:$number:$from:$until:$caption"
+}
+
+/** Unique per tree path; one physical page can belong to two adjacent surahs. */
+private data class VisibleNavRow(
+    val node: NavNode,
+    val depth: Int,
+    val uniqueKey: String,
+    val details: String = "",
+    val surahPageRange: String = ""
+)
+
+/** Reuse the parsed 604-page index between drawer openings; never parse it on the UI thread. */
+private object NavigationSourceCache {
+    suspend fun obtain(context: Context): QuranNavigationPageSource =
+        raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context)
+    val details = ConcurrentHashMap<String, Pair<String, String>>()
 }
 
 private fun range(start: Ref, end: Ref): Pair<Int, Int> =
@@ -111,6 +132,101 @@ private fun childKind(parent: NavKind, mode: String): NavKind? = when {
     else -> null
 }
 
+/** Build exactly the same children for scrolling, highlighting, and flattening. */
+private suspend fun navigationChildren(
+    node: NavNode,
+    mode: String,
+    pages: QuranNavigationPageSource,
+    starts: List<Ref>,
+    candidates: MutableMap<NavKind, List<NavNode>>
+): List<NavNode> {
+    val child = childKind(node.kind, mode) ?: return emptyList()
+    if (child == NavKind.PAGE) {
+        val first = pages.pageOf(QuranNavigationIndex.ref(node.from)) ?: return emptyList()
+        val last = pages.pageOf(QuranNavigationIndex.ref(node.until)) ?: return emptyList()
+        if (first > last) return emptyList()
+        return (first..last).map { NavNode(NavKind.PAGE, it, 0, 0) }
+    }
+    return clipped(candidates.getOrPut(child) { segmentNodes(child, starts) }, node)
+}
+
+private fun matchesCurrent(node: NavNode, currentPage: Int, absolute: Int): Boolean =
+    if (node.kind == NavKind.PAGE) node.number == currentPage
+    else absolute in node.from..node.until
+
+private data class NavigationFocus(val expandedKeys: List<String>, val targetKey: String)
+
+/** Follow the actual verse boundaries, not approximate page ranges. */
+private suspend fun navigationFocus(
+    roots: List<NavNode>, mode: String, currentPage: Int, absolute: Int,
+    pages: QuranNavigationPageSource, starts: List<Ref>
+): NavigationFocus? {
+    val candidates = HashMap<NavKind, List<NavNode>>()
+    var level = roots
+    var parent = ""
+    val expandedKeys = ArrayList<String>(6)
+    var target: String? = null
+    for (depth in 0..6) {
+        val selected = level.firstOrNull { matchesCurrent(it, currentPage, absolute) }
+            ?: break
+        val key = if (parent.isEmpty()) selected.key else "$parent/${selected.key}"
+        target = key
+        val children = navigationChildren(selected, mode, pages, starts, candidates)
+        if (children.none { matchesCurrent(it, currentPage, absolute) }) return NavigationFocus(expandedKeys, key)
+        expandedKeys.add(key)
+        parent = key
+        level = children
+    }
+    return target?.let { NavigationFocus(expandedKeys, it) }
+}
+
+/** Compute row metadata once on IO, not from each LazyColumn item during scrolling. */
+private suspend fun navigationDetails(node: NavNode, pages: QuranNavigationPageSource): Pair<String, String> =
+    NavigationSourceCache.details[node.key] ?: run {
+        val computed = if (node.kind == NavKind.PAGE) {
+            pages.summary(node.number) to ""
+        } else {
+            val a = QuranNavigationIndex.ref(node.from)
+            val b = QuranNavigationIndex.ref(node.until)
+            val startPage = pages.pageOf(a)
+            val endPage = pages.pageOf(b)
+            val sajdas = QuranNavigationIndex.sajdaTilawah.filter {
+                QuranNavigationIndex.absolute(it) in node.from..node.until
+            }.sortedBy(QuranNavigationIndex::absolute)
+            val detail = buildString {
+                append("${a.surah}:${a.ayah} — ${b.surah}:${b.ayah}")
+                if (startPage != null && endPage != null) append(" · стр. $startPage–$endPage")
+                if (sajdas.isNotEmpty()) append("\nСаджда-тилява: ")
+                    .append(sajdas.joinToString { "после $it" })
+            }
+            val surahPages = if (node.kind == NavKind.SURAH) {
+                "${Q7HSurahTitles.countLabel(QuranCatalog.ayahCounts[node.number - 1])} · " +
+                    "стр. ${startPage ?: "…"}–${endPage ?: "…"}"
+            } else ""
+            detail to surahPages
+        }
+        NavigationSourceCache.details.putIfAbsent(node.key, computed) ?: computed
+    }
+
+private suspend fun buildVisibleNavigation(
+    roots: List<NavNode>, mode: String, expandedKeys: Set<String>,
+    pages: QuranNavigationPageSource, starts: List<Ref>
+): List<VisibleNavRow> {
+    val result = ArrayList<VisibleNavRow>(roots.size + 16)
+    val candidates = HashMap<NavKind, List<NavNode>>()
+    suspend fun add(node: NavNode, depth: Int, parent: String) {
+        val uniqueKey = if (parent.isEmpty()) node.key else "$parent/${node.key}"
+        val (detail, pagesLabel) = navigationDetails(node, pages)
+        result.add(VisibleNavRow(node, depth, uniqueKey, detail, pagesLabel))
+        if (uniqueKey in expandedKeys) {
+            navigationChildren(node, mode, pages, starts, candidates)
+                .forEach { add(it, depth + 1, uniqueKey) }
+        }
+    }
+    roots.forEach { add(it, 0, "") }
+    return result
+}
+
 @Composable
 private fun NavigationNodes(
     kind: NavKind,
@@ -120,33 +236,61 @@ private fun NavigationNodes(
     onPage: (Int) -> Unit,
     onAyah: (Int,Int) -> Unit,
     modifier: Modifier = Modifier,
-    selectedNumber: Int = 0
+    selectedNumber: Int = 0,
+    focusedRef: Ref? = null,
+    isVisible: Boolean = true
 ) {
-    val starts by produceState<List<Ref>>(emptyList(), pages) {
-        value = pages.v4.manzilStartRefs()
+    val starts = remember { listOf(1, 5, 10, 17, 26, 37, 50).map { Ref(it, 1) } }
+    val roots = remember(kind) { segmentNodes(kind, starts) }
+    val targetPage = (if (kind == NavKind.PAGE && selectedNumber in 1..604)
+        selectedNumber else currentPage).coerceIn(1, 604)
+    val verse = remember(pages, targetPage, focusedRef) {
+        focusedRef ?: pages.v4.first(targetPage) ?: Ref(1, 1)
     }
-    val roots = remember(kind, starts) {
-        if (kind == NavKind.MANZIL && starts.size != 7) emptyList()
-        else segmentNodes(kind,starts)
-    }
-    val expanded = remember(kind,mode) { mutableStateMapOf<String,Boolean>() }
-    val state = rememberLazyListState()
-    LaunchedEffect(kind, selectedNumber, roots.size) {
-        if (selectedNumber in 1..roots.size) state.scrollToItem(selectedNumber - 1)
-    }
-    if (roots.isEmpty()) {
-        Box(modifier.fillMaxWidth().heightIn(min=70.dp), contentAlignment = Alignment.Center) {
-            CircularProgressIndicator()
+    val targetAbsolute = remember(verse) { QuranNavigationIndex.absolute(verse) }
+    val expanded = remember(kind, mode) { mutableStateMapOf<String, Boolean>() }
+    // An immutable snapshot is passed to IO; no mutable Compose state crosses threads.
+    val expandedKeys = expanded.filterValues { it }.keys.toSet()
+    val initialRows = remember(roots) { roots.map { VisibleNavRow(it, 0, it.key) } }
+    val visibleRows by produceState(initialRows, roots, mode, expandedKeys, pages) {
+        value = withContext(Dispatchers.IO) {
+            buildVisibleNavigation(roots, mode, expandedKeys, pages, starts)
         }
-        return
     }
-    LazyColumn(state = state, modifier = modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(bottom=20.dp)) {
-        items(roots, key={it.key}) { item ->
+    val state = rememberLazyListState()
+
+    // Re-opening Contents repositions the list even if the page number did not change.
+    // When the tree is selected, expand *only* the ancestors of the current ayah.
+    // User-driven expanding/collapsing or scrolling must not trigger a second auto-scroll.
+    LaunchedEffect(isVisible, kind, mode, targetPage, targetAbsolute, selectedNumber, pages) {
+        if (!isVisible || roots.isEmpty()) return@LaunchedEffect
+        val focus = withContext(Dispatchers.IO) {
+            navigationFocus(roots, mode, targetPage, targetAbsolute, pages, starts)
+        } ?: return@LaunchedEffect
+        if (mode == "tree") {
+            expanded.clear()
+            focus.expandedKeys.forEach { expanded[it] = true }
+        }
+        val rows = withTimeoutOrNull(1800L) {
+            snapshotFlow { visibleRows }.first { result ->
+                result.any { it.uniqueKey == focus.targetKey }
+            }
+        } ?: visibleRows
+        val index = rows.indexOfFirst { it.uniqueKey == focus.targetKey }
+            .takeIf { it >= 0 }
+            ?: rows.indexOfFirst { it.node.kind == kind && matchesCurrent(it.node, targetPage, targetAbsolute) }
+        if (index >= 0) state.scrollToItem(index)
+    }
+
+    LazyColumn(
+        state = state, modifier = modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(bottom = 20.dp)
+    ) {
+        items(visibleRows, key = { it.uniqueKey }, contentType = { it.node.kind }) { row ->
             NavigationNodeRow(
-                node=item, depth=0, mode=mode, pages=pages, expanded=expanded,
-                manzilStarts=starts, onPage=onPage, onAyah=onAyah,
-                active=if (kind == NavKind.PAGE) currentPage == item.number else selectedNumber == item.number
+                row = row, mode = mode, expanded = expanded,
+                onPage = onPage, onAyah = onAyah,
+                active = matchesCurrent(row.node, targetPage, targetAbsolute)
             )
         }
     }
@@ -154,51 +298,37 @@ private fun NavigationNodes(
 
 @Composable
 private fun NavigationNodeRow(
-    node: NavNode,
-    depth: Int,
+    row: VisibleNavRow,
     mode: String,
-    pages: QuranNavigationPageSource,
     expanded: MutableMap<String,Boolean>,
-    manzilStarts: List<Ref>,
     onPage: (Int) -> Unit,
     onAyah: (Int,Int) -> Unit,
-    active: Boolean = false
+    active: Boolean
 ) {
-    val next = childKind(node.kind,mode)
-    val isExpanded = expanded[node.key] == true
-    val details by produceState("Загрузка сведений…",node.key,pages) {
-        value = if (node.kind == NavKind.PAGE) pages.summary(node.number)
-        else {
-            val a = QuranNavigationIndex.ref(node.from)
-            val b = QuranNavigationIndex.ref(node.until)
-            val startPage = pages.pageOf(a)
-            val endPage = pages.pageOf(b)
-            buildString {
-                append("${a.surah}:${a.ayah} — ${b.surah}:${b.ayah}")
-                if (startPage != null && endPage != null) append(" · стр. $startPage–$endPage")
-                val sajdas = QuranNavigationIndex.sajdaTilawah.filter {
-                    QuranNavigationIndex.absolute(it) in node.from..node.until
-                }.sortedBy(QuranNavigationIndex::absolute)
-                if (sajdas.isNotEmpty()) append("\nСаджда-тилява: ").append(sajdas.joinToString { "после $it" })
-            }
-        }
-    }
+    val node = row.node
+    val next = childKind(node.kind, mode)
+    val isExpanded = expanded[row.uniqueKey] == true
     Column(Modifier.fillMaxWidth()) {
         Surface(
             onClick = {
                 if (node.kind == NavKind.PAGE) onPage(node.number)
-                else QuranNavigationIndex.ref(node.from).let { onAyah(it.surah,it.ayah) }
+                else QuranNavigationIndex.ref(node.from).let { onAyah(it.surah, it.ayah) }
             },
-            modifier=Modifier.fillMaxWidth().padding(start=(depth*13).dp, end=4.dp, top=2.dp,bottom=2.dp),
-            color=if (active) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surface,
-            shape=RoundedCornerShape(12.dp)
+            modifier = Modifier.fillMaxWidth().padding(
+                start = (row.depth * 13).dp, end = 4.dp, top = 2.dp, bottom = 2.dp
+            ),
+            color = if (active) MaterialTheme.colorScheme.primaryContainer
+                else MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(12.dp)
         ) {
-            Row(Modifier.fillMaxWidth().padding(start=11.dp,end=3.dp,top=9.dp,bottom=9.dp),
-                verticalAlignment=Alignment.CenterVertically) {
-                if (depth == 0) {
-                    Text("${node.number}", modifier=Modifier.width(31.dp),
-                        style=MaterialTheme.typography.labelLarge,
-                        color=MaterialTheme.colorScheme.primary, textAlign=TextAlign.Center)
+            Row(
+                Modifier.fillMaxWidth().padding(start=11.dp,end=3.dp,top=9.dp,bottom=9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (row.depth == 0) {
+                    Text("${node.number}", modifier = Modifier.width(31.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary, textAlign = TextAlign.Center)
                 } else {
                     Icon(Icons.Default.SubdirectoryArrowRight,null,Modifier.size(19.dp),
                         tint=MaterialTheme.colorScheme.onSurfaceVariant)
@@ -211,14 +341,7 @@ private fun NavigationNodeRow(
                         Text(Q7HSurahTitles.translation(node.number),
                             style=MaterialTheme.typography.bodySmall,
                             color=MaterialTheme.colorScheme.onSurfaceVariant)
-                        val firstPage by produceState<Int?>(null, node.number, pages) {
-                            value = pages.pageOf(Ref(node.number,1))
-                        }
-                        val lastPage by produceState<Int?>(null, node.number, pages) {
-                            value = pages.pageOf(Ref(node.number,QuranCatalog.ayahCounts[node.number-1]))
-                        }
-                        Text("${Q7HSurahTitles.countLabel(QuranCatalog.ayahCounts[node.number-1])} · " +
-                            "стр. ${firstPage ?: "…"}–${lastPage ?: "…"}",
+                        Text(row.surahPageRange,
                             style=MaterialTheme.typography.labelSmall,
                             color=MaterialTheme.colorScheme.onSurfaceVariant)
                         val sajdas = remember(node.number) {
@@ -229,12 +352,12 @@ private fun NavigationNodeRow(
                             style=MaterialTheme.typography.labelSmall,
                             color=MaterialTheme.colorScheme.onSurfaceVariant)
                     } else {
-                        Text(details,style=MaterialTheme.typography.labelSmall,
+                        Text(row.details,style=MaterialTheme.typography.labelSmall,
                             color=MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
                 if (next != null) {
-                    IconButton(onClick={expanded[node.key]=!isExpanded}) {
+                    IconButton(onClick={expanded[row.uniqueKey]=!isExpanded}) {
                         Icon(if (isExpanded) Icons.Default.ExpandLess else Icons.Default.ChevronRight,
                             if (isExpanded) "Свернуть" else "Раскрыть")
                     }
@@ -243,21 +366,6 @@ private fun NavigationNodeRow(
                         Modifier.padding(end=10.dp).size(18.dp),
                         tint=MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            }
-        }
-        if (isExpanded && next != null) {
-            val children by produceState<List<NavNode>>(emptyList(), node.key, next, pages) {
-                if (next == NavKind.PAGE) {
-                    val start = pages.pageOf(QuranNavigationIndex.ref(node.from))
-                    val end = pages.pageOf(QuranNavigationIndex.ref(node.until))
-                    value = if (start == null || end == null) emptyList()
-                    else (start..end).map { NavNode(NavKind.PAGE,it,0,0) }
-                } else {
-                    value = clipped(segmentNodes(next,manzilStarts),node)
-                }
-            }
-            children.forEach { child ->
-                NavigationNodeRow(child,depth+1,mode,pages,expanded,manzilStarts,onPage,onAyah)
             }
         }
     }
@@ -272,10 +380,21 @@ internal fun NavigationContent(
     highlightedSurah: Int?,
     descriptions: CatalogDetails,
     onClick: (QuranCatalog.Segment,Int) -> Unit,
-    onJumpAyah: (Int,Int) -> Unit
+    onJumpAyah: (Int,Int) -> Unit,
+    highlightedAyah: Int? = null,
+    isVisible: Boolean = true
 ) {
     val context = LocalContext.current
-    val pages = remember(context.applicationContext) { QuranNavigationPageSource(context.applicationContext) }
+    var navigationError by remember { mutableStateOf<String?>(null) }
+    val pages by produceState<QuranNavigationPageSource?>(null, context.applicationContext) {
+        try {
+            value = withContext(Dispatchers.IO) {
+                NavigationSourceCache.obtain(context.applicationContext)
+            }
+        } catch (failure: Exception) {
+            navigationError = failure.localizedMessage ?: "Не удалось открыть индекс навигации"
+        }
+    }
     var tree by rememberSaveable { mutableStateOf(false) }
     var treeRoot by rememberSaveable { mutableStateOf("MANZIL") }
     var jump by remember { mutableStateOf(false) }
@@ -286,13 +405,24 @@ internal fun NavigationContent(
         QuranCatalog.Segment.HIZB -> NavKind.HIZB
         QuranCatalog.Segment.MANZIL -> NavKind.MANZIL
     }
-    val selected = when (kind) {
-        NavKind.SURAH -> highlightedSurah ?: pages.v4.segmentForPage(QuranCatalog.Segment.SURAH,currentPage)
-        NavKind.PAGE -> currentPage
-        NavKind.JUZ -> pages.v4.segmentForPage(QuranCatalog.Segment.JUZ,currentPage)
-        NavKind.HIZB -> pages.v4.segmentForPage(QuranCatalog.Segment.HIZB,currentPage)
-        NavKind.MANZIL -> pages.v4.segmentForPage(QuranCatalog.Segment.MANZIL,currentPage)
-        NavKind.HALF -> 0
+    // The reading position must not follow the currently playing audio surah.
+    // On a shared page, preserve the user's selected ayah when it is on that page.
+    val focused = remember(pages, currentPage, highlightedSurah, highlightedAyah) {
+        val onPage = pages?.v4?.verses(currentPage).orEmpty()
+        onPage.firstOrNull { it.surah == highlightedSurah && it.ayah == highlightedAyah }
+            ?: onPage.firstOrNull { it.surah == highlightedSurah }
+            ?: onPage.firstOrNull()
+    }
+    val selected = remember(kind, currentPage, focused) {
+        when (kind) {
+            NavKind.SURAH -> focused?.surah ?: 1
+            NavKind.PAGE -> currentPage
+            NavKind.JUZ -> focused?.let { QuranNavigationIndex.position(it).juz } ?: 1
+            NavKind.HIZB -> focused?.let { QuranNavigationIndex.position(it).hizb } ?: 1
+            NavKind.MANZIL -> listOf(1,5,10,17,26,37,50)
+                .indexOfLast { it <= (focused?.surah ?: 1) }.coerceAtLeast(0) + 1
+            NavKind.HALF -> focused?.let { QuranNavigationIndex.halfFor(it) } ?: 1
+        }
     }
     Column(Modifier.fillMaxSize()) {
         OutlinedButton(onClick={jump=true},
@@ -319,17 +449,26 @@ internal fun NavigationContent(
                 }
             }
         }
-        NavigationNodes(kind=kind,mode=if (tree) "tree" else segment.name.lowercase(),
-            currentPage=currentPage,pages=pages,
-            onPage={onClick(QuranCatalog.Segment.PAGE,it)},onAyah=onJumpAyah,
-            modifier=Modifier.weight(1f),selectedNumber=selected)
+        val source = pages
+        if (source != null) {
+            NavigationNodes(kind=kind,mode=if (tree) "tree" else segment.name.lowercase(),
+                currentPage=currentPage,pages=source,
+                onPage={onClick(QuranCatalog.Segment.PAGE,it)},onAyah=onJumpAyah,
+                modifier=Modifier.weight(1f),selectedNumber=selected,
+                focusedRef=focused, isVisible=isVisible)
+        } else {
+            Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment=Alignment.Center) {
+                if (navigationError != null) Text(navigationError!!)
+                else CircularProgressIndicator()
+            }
+        }
     }
     if (jump) PageJumpDialog(currentPage,descriptions,{jump=false},
         {n->jump=false;onClick(QuranCatalog.Segment.PAGE,n)},
-        {s,a->jump=false;onJumpAyah(s,a)})
+        {s,a->jump=false;onJumpAyah(s,a)}, prefetched = pages)
 }
 
-/** The original UI shape is preserved; five horizontally scrollable segmented modes. */
+/** Page index loading is suspend/IO-bound: never invoke it inside remember{}. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun PageJumpDialog(
@@ -337,13 +476,64 @@ internal fun PageJumpDialog(
     descriptions: CatalogDetails,
     onDismiss: () -> Unit,
     onGo: (Int) -> Unit,
-    onGoAyah: (Int,Int) -> Unit
+    onGoAyah: (Int,Int) -> Unit,
+    prefetched: QuranNavigationPageSource? = null
 ) {
-    val context=LocalContext.current
+    val appContext = LocalContext.current.applicationContext
+    var retryKey by remember { mutableIntStateOf(0) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    val pages by produceState<QuranNavigationPageSource?>(prefetched, appContext, prefetched, retryKey) {
+        if (prefetched != null) {
+            value = prefetched
+        } else {
+            loadError = null
+            try {
+                // obtain() delegates to Dispatchers.IO and uses the process-wide cache.
+                value = NavigationSourceCache.obtain(appContext)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                loadError = failure.localizedMessage ?: "Не удалось открыть индекс навигации"
+            }
+        }
+    }
+    val readyPages = pages
+    if (readyPages == null) {
+        AlertDialog(
+            onDismissRequest = onDismiss,
+            title = { Text("Перейти") },
+            text = {
+                if (loadError != null) Text(loadError!!)
+                else Row(verticalAlignment = Alignment.CenterVertically) {
+                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text("Подготовка навигации…")
+                }
+            },
+            confirmButton = {
+                if (loadError != null) TextButton(onClick = { retryKey++ }) { Text("Повторить") }
+            },
+            dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
+        )
+        return
+    }
+    PageJumpDialogReady(initialPage, descriptions, onDismiss, onGo, onGoAyah, readyPages)
+}
+
+/** The original UI shape is preserved; five horizontally scrollable segmented modes. */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun PageJumpDialogReady(
+    initialPage: Int,
+    descriptions: CatalogDetails,
+    onDismiss: () -> Unit,
+    onGo: (Int) -> Unit,
+    onGoAyah: (Int,Int) -> Unit,
+    pages: QuranNavigationPageSource
+) {
     val focusManager=LocalFocusManager.current
     val keyboard=LocalSoftwareKeyboardController.current
     val blankClicks=remember { MutableInteractionSource() }
-    val pages=remember(context.applicationContext){QuranNavigationPageSource(context.applicationContext)}
     var mode by rememberSaveable { mutableStateOf("page") }
     var input by rememberSaveable(initialPage){mutableStateOf(initialPage.toString())}
     var surah by rememberSaveable(initialPage){mutableIntStateOf(pages.v4.segmentForPage(QuranCatalog.Segment.SURAH,initialPage))}
@@ -373,7 +563,9 @@ internal fun PageJumpDialog(
     // the space BETWEEN the summary and the fields, never between the fields and
     // the bottom navigation tabs. The actual window height also matters on tablets.
     val screenHeight = androidx.compose.ui.platform.LocalConfiguration.current.screenHeightDp
-    val contentHeight = (screenHeight - 220).coerceIn(310, 490).dp
+    // In landscape, 310dp may exceed the entire available dialog height.
+    // Short screens keep a compact scrollable body; tall tablets use the cap.
+    val contentHeight = (screenHeight - 190).coerceIn(140, 490).dp
     AlertDialog(
         onDismissRequest=onDismiss,
         title={Text("Перейти")},

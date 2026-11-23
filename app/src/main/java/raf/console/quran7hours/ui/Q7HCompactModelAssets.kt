@@ -12,7 +12,7 @@ internal object Q7HCompactModelAssets {
     fun load(context: Context): Q7HCompactModelV1? {
         cached?.let { return it }
         return try {
-            context.applicationContext.assets.open(PATH).use { stream ->
+            raf.console.quran7hours.data.Q7HAssetIO.open(context.applicationContext, PATH).use { stream ->
                 Q7HCompactModelV1.fromStream(stream).also { cached = it }
             }
         } catch (_: IOException) {

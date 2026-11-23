@@ -50,53 +50,8 @@ internal fun Q7HInkSettingsSection(prefs: UserPreferences) {
     fun refresh() { colors = db.inkColors() }
 
     Text("Графические заметки", style = MaterialTheme.typography.headlineSmall)
-    // Calibrate installed images. Profiles live in app files and are backed up;
-    // original Qur'an images/fonts are not copied into the user's backup.
-    var calibration by remember(context) {
-        mutableStateOf(Q7HSmartAyahCalibration.status(context))
-    }
-    LaunchedEffect(context) {
-        while (true) {
-            calibration = Q7HSmartAyahCalibration.status(context)
-            kotlinx.coroutines.delay(1400L)
-        }
-    }
-    HorizontalDivider()
-    Text("Умный выделитель · калибровка 604 страниц",
-        style = MaterialTheme.typography.titleMedium)
-    Text("Проверяет геометрию на исходных изображениях Мусхафа, " +
-        "доступных на устройстве. Использует QPC-разметку и реальные пиксели: " +
-        "высоту букв, огласовки и пробелы между словами. " +
-        "Непрошедшие страницы не размечаются вслепую. " +
-        "Для другого набора изображений калибровку нужно запустить повторно.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant)
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(onClick = {
-            Q7HSmartAyahCalibration.start(context,
-                Q7HSmartAyahCalibration.selectedVariant(context,prefs))
-            calibration = Q7HSmartAyahCalibration.status(context)
-        }, enabled = !calibration.running, modifier = Modifier.weight(1f)) {
-            Text("Калибровать 604 страницы", maxLines = 2)
-        }
-        if (calibration.running) OutlinedButton(onClick = {
-            Q7HSmartAyahCalibration.stop(context)
-            calibration = Q7HSmartAyahCalibration.status(context)
-        }) { Text("Стоп") }
-    }
-    if (calibration.processed > 0 || calibration.running) {
-        LinearProgressIndicator(progress = { calibration.processed / 604f },
-            modifier = Modifier.fillMaxWidth())
-        Text("${calibration.processed}/604 · обработано: ${calibration.success} · " +
-            "нет геометрии или изображения: ${calibration.failed}" +
-            (if (calibration.running) " · выполняется" else ""),
-            style = MaterialTheme.typography.labelSmall)
-    }
-    Text("Калибровка не изменяет Коран. Расчётные профили сохраняются в резервных " +
-        "копиях; изображения и QPC-файлы должны быть загружены. " +
-        "Перед использованием проверьте несколько сложных страниц вручную.",
-        style = MaterialTheme.typography.bodySmall,
-        color = MaterialTheme.colorScheme.onSurfaceVariant)
+    // Per-page geometry is prepared on demand in Q7HSmartAyahMarker.
+    // No manual 604-page setup is required for a reader to start using the marker.
     HorizontalDivider()
     Text(
         "В первом ряду палитры располагаются цвета таджвида — это сделано для тех, " +

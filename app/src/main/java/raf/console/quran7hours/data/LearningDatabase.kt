@@ -64,8 +64,15 @@ data class InkStroke(
 class LearningDatabase(private val appContext: Context) {
     private val db = LearningRoomDatabase.open(appContext)
     private val dao = db.learningDao()
+    // MainActivity prepares this on IO; verse cards consume it without SQL queries.
+    @Volatile private var cachedTypes: List<BookmarkType> = emptyList()
+    fun typesSnapshot(): List<BookmarkType> = cachedTypes
     private fun uuid() = java.util.UUID.randomUUID().toString()
     private fun <T> io(block: suspend () -> T): T = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) { block() }
+    private fun <T> ioWrite(block: suspend () -> T): T = io(block).also {
+        Q7HBackupSchedule.requestSnapshot(appContext)
+    }
+
 
     private data class Backup(
         val types: List<BookmarkTypeEntity>, val bookmarks: List<BookmarkEntity>,
@@ -228,8 +235,8 @@ class LearningDatabase(private val appContext: Context) {
     }
 
     private fun BookmarkTypeEntity.domain() = BookmarkType(id, name, purpose, color, icon, isCustom != 0)
-    fun types(): List<BookmarkType> = io { dao.types().map { it.domain() } }
-    fun saveType(id: Long?, name: String, purpose: String, color: Long, icon: String = "bookmark"): Long = io {
+    fun types(): List<BookmarkType> = io { dao.types().map { it.domain() } }.also { cachedTypes = it }
+    fun saveType(id: Long?, name: String, purpose: String, color: Long, icon: String = "bookmark"): Long = ioWrite {
         require(name.isNotBlank())
         if (id == null) dao.insertType(BookmarkTypeEntity(name = name.trim(), purpose = purpose.trim(),
             color = color and 0xFFFFFFFFL, icon = icon, isCustom = 1, uuid = uuid()))
@@ -239,14 +246,14 @@ class LearningDatabase(private val appContext: Context) {
             id
         }
     }
-    fun deleteCustomType(id: Long) = io { dao.deleteCustomType(id); Unit }
-    fun addBookmark(page: Int, typeId: Long) = io {
+    fun deleteCustomType(id: Long) = ioWrite { dao.deleteCustomType(id); Unit }
+    fun addBookmark(page: Int, typeId: Long) = ioWrite {
         require(page in 1..604)
         dao.insertBookmark(BookmarkEntity(page = page, typeId = typeId,
             createdAt = System.currentTimeMillis(), uuid = uuid()))
         Unit
     }
-    fun removeBookmark(id: Long) = io { dao.removeBookmark(id); Unit }
+    fun removeBookmark(id: Long) = ioWrite { dao.removeBookmark(id); Unit }
     fun bookmarks(): List<LearningBookmark> = io {
         val types = dao.types().associateBy { it.id }
         dao.bookmarks().mapNotNull { row ->
@@ -257,7 +264,7 @@ class LearningDatabase(private val appContext: Context) {
         runCatching { NoteScope.valueOf(scope) }.getOrDefault(NoteScope.NONE),
         targetNumber, surah, ayahFirst, ayahLast, bookmarkId, updatedAt)
     fun notes(): List<LearningNote> = io { dao.notes().map { it.domain() } }
-    fun saveNote(note: LearningNote): Long = io {
+    fun saveNote(note: LearningNote): Long = ioWrite {
         require(note.title.isNotBlank() || note.body.isNotBlank())
         val now = System.currentTimeMillis()
         val old = if (note.id > 0) dao.noteById(note.id) else null
@@ -268,15 +275,22 @@ class LearningDatabase(private val appContext: Context) {
             updatedAt = now, uuid = old?.uuid ?: uuid())
         if (old == null) dao.insertNote(row) else { dao.updateNote(row); row.id }
     }
-    fun deleteNote(id: Long) = io { dao.deleteNote(id); Unit }
+    fun deleteNote(id: Long) = ioWrite { dao.deleteNote(id); Unit }
     fun hafizNote(surah: Int, ayah: Int): String = io { dao.hafizNote(surah, ayah)?.body.orEmpty() }
-    fun saveHafizNote(surah: Int, ayah: Int, body: String) = io {
+    fun saveHafizNote(surah: Int, ayah: Int, body: String) = ioWrite {
         require(QuranCatalog.isValidAyah(surah, ayah))
         val old = dao.hafizNote(surah, ayah)
         dao.putHafizNote(HafizNoteEntity(surah, ayah, body, System.currentTimeMillis(), old?.uuid ?: uuid()))
         Unit
     }
     fun hasInk(page: Int): Boolean = io { dao.hasInk(page) }
+    /** One Room query instead of 604 queries; parse only top-level JSON array lengths on IO. */
+    fun graphicPageCounts(): List<Pair<Int, Int>> = io {
+        dao.inkPageSummaries().mapNotNull { row ->
+            val count = runCatching { JSONArray(row.strokesJson).length() }.getOrDefault(0)
+            if (count > 0) row.page to count else null
+        }
+    }
     fun loadInk(page: Int): List<InkStroke> = io {
         val raw = dao.annotation(page)?.strokesJson ?: "[]"
         runCatching {
@@ -299,7 +313,88 @@ class LearningDatabase(private val appContext: Context) {
             }
         }.getOrDefault(emptyList())
     }
-    fun saveInk(page: Int, strokes: List<InkStroke>) = io {
+    // Single-writer queue coalesces successive drawing updates for the same page.
+    // UI never waits for Room/JSON on the tap/drag path. Pending writes are
+    // drained before a synchronous save (ON_PAUSE, explicit exit/rollback).
+    private companion object {
+        // A process-wide writer thread: recreating MainActivity must not create
+        // another permanently live executor/thread.
+        val inkIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
+            Thread(task, "Q7H-Ink-Persistence").apply { isDaemon = true }
+        }
+    }
+    private val inkQueueLock = Any()
+    private val inkPending = LinkedHashMap<Int, List<InkStroke>>()
+    private var inkDrainRunning = false
+    private var inkLastError: Throwable? = null
+
+    fun queueInkSave(page: Int, strokes: List<InkStroke>) {
+        require(page in 1..604)
+        // O(n) shallow snapshot on Main, never O(total points) deep copying.
+        // InkStroke/InkPoint are immutable value records; all finished drawing
+        // strokes are created with active.toList(), never a live Compose list.
+        // The worker takes its own deep copy before JSON serialization.
+        val frozen = strokes.toList()
+        synchronized(inkQueueLock) {
+            inkPending[page] = frozen
+            if (!inkDrainRunning) {
+                inkDrainRunning = true
+                inkIoExecutor.execute { drainQueuedInk() }
+            }
+        }
+    }
+
+    private fun drainQueuedInk() {
+        while (true) {
+            val next = synchronized(inkQueueLock) {
+                val entry = inkPending.entries.firstOrNull()
+                if (entry == null) {
+                    inkDrainRunning = false
+                    return
+                }
+                inkPending.remove(entry.key)
+                entry.key to entry.value
+            }
+            try {
+                // Freeze nested point sequences off Main. The UI never mutates
+                // an existing stroke in place: edits replace complete InkStrokes.
+                val immutableSnapshot = next.second.map { it.copy(points = it.points.toList()) }
+                persistInkImmediately(next.first, immutableSnapshot)
+                synchronized(inkQueueLock) { inkLastError = null }
+            } catch (error: Throwable) {
+                android.util.Log.e("Q7HInk", "Deferred page-ink write failed", error)
+                synchronized(inkQueueLock) {
+                    // Do not overwrite a NEWER snapshot for this page.
+                    if (!inkPending.containsKey(next.first)) inkPending[next.first] = next.second
+                    inkLastError = error
+                    inkDrainRunning = false
+                }
+                return
+            }
+        }
+    }
+
+    /** A durable barrier for explicit save, pause and backup-adjacent operations. */
+    fun flushInkWrites() {
+        val task = synchronized(inkQueueLock) {
+            if (inkPending.isNotEmpty() && !inkDrainRunning) {
+                inkDrainRunning = true
+                inkIoExecutor.execute { drainQueuedInk() }
+            }
+            inkIoExecutor.submit { Unit }
+        }
+        task.get()
+        synchronized(inkQueueLock) {
+            inkLastError?.let { throw java.io.IOException("Не удалось сохранить графические заметки", it) }
+        }
+    }
+
+    fun saveInk(page: Int, strokes: List<InkStroke>) {
+        flushInkWrites()
+        persistInkImmediately(page, strokes)
+    }
+
+    private fun persistInkImmediately(page: Int, strokes: List<InkStroke>) = ioWrite {
         require(page in 1..604)
         val arr = JSONArray().apply {
             strokes.forEach { stroke ->
@@ -323,24 +418,24 @@ class LearningDatabase(private val appContext: Context) {
         dao.inkColors().map { row -> InkPaletteColor(row.id,row.argb,row.purpose,row.sortOrder,
             row.isTajweed == 1,row.isCustom == 1) }
     }
-    fun addInkColor(color: Long, purpose: String) = io {
+    fun addInkColor(color: Long, purpose: String) = ioWrite {
         val rows=dao.inkColors()
         dao.putInkColor(InkColorEntity(argb=color and 0xFFFFFFFFL,
             purpose=purpose.take(120), sortOrder=(rows.maxOfOrNull { it.sortOrder } ?: -1)+1,
             isCustom=1))
         Unit
     }
-    fun updateInkPurpose(id: Long, purpose: String) = io {
+    fun updateInkPurpose(id: Long, purpose: String) = ioWrite {
         dao.inkColors().firstOrNull { it.id==id }?.let {
             dao.updateInkColor(it.copy(purpose=purpose.take(160)))
         }
     }
-    fun updateInkColor(id: Long, color: Long) = io {
+    fun updateInkColor(id: Long, color: Long) = ioWrite {
         dao.inkColors().firstOrNull { it.id==id }?.let {
             dao.updateInkColor(it.copy(argb=color and 0xFFFFFFFFL))
         }
     }
-    fun moveInkColor(id: Long, delta: Int) = io {
+    fun moveInkColor(id: Long, delta: Int) = ioWrite {
         db.withTransaction {
             val rows=dao.inkColors()
             val index=rows.indexOfFirst { it.id==id }
@@ -356,6 +451,6 @@ class LearningDatabase(private val appContext: Context) {
             }
         }
     }
-    fun deleteInkColor(id: Long) = io { dao.deleteCustomInkColor(id) }
+    fun deleteInkColor(id: Long) = ioWrite { dao.deleteCustomInkColor(id) }
 
 }

@@ -258,7 +258,7 @@ private object AdjustableQpcFonts {
         val app = context.applicationContext
         val font = runCatching {
             if (dark && tajweed) {
-                val bytes = app.assets.open(path).use { it.readBytes() }
+                val bytes = raf.console.quran7hours.data.Q7HAssetIO.open(app, path).use { it.readBytes() }
                 val darkBytes = Q7HOriginalQpcNightPalette.createDarkFontBytes(bytes)
                 val nightTypeface = darkBytes?.let {
                     runCatching { Q7HNightQpcFontCache.load(app, page, it) }
@@ -269,10 +269,10 @@ private object AdjustableQpcFonts {
                 }
                 nightTypeface ?: run {
                     Log.e("Q7HTafsirDisplay", "Dark QCF V4 palette unavailable for $path; using readable V2")
-                    Typeface.createFromAsset(app.assets, "quran/qpc-v4/fonts/v2/p$page.ttf")
+                    raf.console.quran7hours.data.Q7HAssetIO.typeface(app, "quran/qpc-v4/fonts/v2/p$page.ttf")
                 }
             } else {
-                Typeface.createFromAsset(app.assets, path)
+                raf.console.quran7hours.data.Q7HAssetIO.typeface(app, path)
             }
         }.onFailure { Log.e("Q7HTafsirDisplay", "Cannot load $key", it) }
             .getOrNull() ?: return null
@@ -311,13 +311,14 @@ internal fun warmAdjustableQpcFonts(context: Context, ayahs: Collection<Original
 internal fun Q7HAdjustableOriginalQpcText(
     ayah: OriginalQpcAyah,
     tajweed: Boolean,
-    fontSizeSp: Float
+    fontSizeSp: Float,
+    modifier: Modifier = Modifier.fillMaxWidth()
 ) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.45f
     val textColor = if (dark) android.graphics.Color.WHITE
         else MaterialTheme.colorScheme.onSurface.toArgb()
     AndroidView(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
         factory = { context ->
             TextView(context).apply {
                 gravity = Gravity.RIGHT

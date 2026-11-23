@@ -34,11 +34,11 @@ class BookmarkStore(private val context: Context) {
 
     /** The original asset may specify palette colors, but never assigned pages. */
     val palette: List<Pair<String, Long>> by lazy {
-        val json = context.assets.list("Bookmarks").orEmpty()
+        val json = Q7HAssetIO.list(context, "Bookmarks").orEmpty()
             .filter { it.endsWith(".json", ignoreCase = true) }.sorted()
             .asSequence().mapNotNull { filename ->
                 runCatching {
-                    context.assets.open("Bookmarks/$filename").bufferedReader().use { JSONTokener(it.readText()).nextValue() }
+                    Q7HAssetIO.open(context, "Bookmarks/$filename").bufferedReader().use { JSONTokener(it.readText()).nextValue() }
                 }.getOrNull() as? JSONObject
             }.firstOrNull { it.has("colors") || it.has("palette") }
         val colors = json?.optJSONArray("colors") ?: json?.optJSONArray("palette")

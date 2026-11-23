@@ -41,7 +41,28 @@ internal data class OriginalQpcPart(
     val glyphs: String,
     val rubStarOffsets: List<Int> = emptyList()
 )
-internal data class OriginalQpcAyah(val parts: List<OriginalQpcPart>)
+/** Original per-word glyph runs, keyed by physical QPC font page. Never synthesize glyphs. */
+internal data class OriginalQpcWordGlyph(val readable: String, val part: OriginalQpcPart)
+internal data class OriginalQpcAyah(
+    val parts: List<OriginalQpcPart>,
+    val dictionaryWords: List<OriginalQpcWordGlyph> = emptyList()
+)
+
+/** Only use the font glyphs when the source word and dictionary word agree. */
+internal fun q7hVerifiedDictionaryGlyphs(
+    ayah: OriginalQpcAyah?, dictionary: List<raf.console.quran7hours.data.WordByWordStore.Word>
+): List<OriginalQpcPart>? {
+    val source = ayah?.dictionaryWords ?: return null
+    if (source.isEmpty() || source.size != dictionary.size) return null
+    return source.mapIndexed { index, item ->
+        val gloss = dictionary[index]
+        if (gloss.position != index + 1 ||
+            qpcSkeleton(item.readable) != qpcSkeleton(gloss.arabic) ||
+            item.part.glyphs.isBlank()) return null
+        item.part
+    }
+}
+
 
 private const val QPC_ROOT = "quran/qpc-v4"
 private const val LOG_TAG = "QpcTafsir"
@@ -108,6 +129,7 @@ private data class OriginalQpcWord(
  * It never uses a similar neighboring ayah or maps text by page order alone.
  */
 internal class OriginalQpcTafsirRepository(context: Context) {
+    private val context = context.applicationContext
     private val assets = context.applicationContext.assets
     private val indexLock = Mutex()
     @Volatile private var versePages: Map<Long, List<Int>>? = null
@@ -118,13 +140,13 @@ internal class OriginalQpcTafsirRepository(context: Context) {
 
     // Android AssetManager.list() returns only filenames, not recursive descendants.
     private val v4Files: Set<String> by lazy {
-        runCatching { assets.list("$QPC_ROOT/fonts/v4")?.toSet().orEmpty() }.getOrDefault(emptySet())
+        runCatching { raf.console.quran7hours.data.Q7HAssetIO.list(context, "$QPC_ROOT/fonts/v4")?.toSet().orEmpty() }.getOrDefault(emptySet())
     }
     private val v2Files: Set<String> by lazy {
-        runCatching { assets.list("$QPC_ROOT/fonts/v2")?.toSet().orEmpty() }.getOrDefault(emptySet())
+        runCatching { raf.console.quran7hours.data.Q7HAssetIO.list(context, "$QPC_ROOT/fonts/v2")?.toSet().orEmpty() }.getOrDefault(emptySet())
     }
     private val layoutFiles: Set<String> by lazy {
-        runCatching { assets.list("$QPC_ROOT/layout")?.toSet().orEmpty() }.getOrDefault(emptySet())
+        runCatching { raf.console.quran7hours.data.Q7HAssetIO.list(context, "$QPC_ROOT/layout")?.toSet().orEmpty() }.getOrDefault(emptySet())
     }
 
     private val packComplete: Boolean by lazy {
@@ -195,10 +217,14 @@ internal class OriginalQpcTafsirRepository(context: Context) {
                 continue
             }
             val parts = ArrayList<OriginalQpcPart>()
+            val dictionaryGlyphs = ArrayList<OriginalQpcWordGlyph>()
             for (word in words) {
                 if (word.glyphs.isBlank()) continue
                 // The glyph and its actual physical QPC page always agree.
                 val fontPage = word.page
+                dictionaryGlyphs.add(
+                    OriginalQpcWordGlyph(word.word, OriginalQpcPart(fontPage, word.glyphs))
+                )
                 // In the source layout, the star is identified by the readable
                 // word text "۞ ...", NOT by a fixed QPC character code. Every
                 // page reuses U+FC41, so relying on its code would also pad
@@ -240,7 +266,7 @@ internal class OriginalQpcTafsirRepository(context: Context) {
                     }
                     parts[0] = parts[0].copy(glyphs = fixed)
                 }
-                result[key] = OriginalQpcAyah(parts)
+                result[key] = OriginalQpcAyah(parts, dictionaryGlyphs)
             }
         }
         result
@@ -270,7 +296,7 @@ internal class OriginalQpcTafsirRepository(context: Context) {
         synchronized(pageCache) { pageCache[page]?.let { return it } }
         val path = "$QPC_ROOT/layout/page-${page.toString().padStart(3, '0')}.json"
         val words = try {
-            assets.open(path).bufferedReader(Charsets.UTF_8).use { stream ->
+            raf.console.quran7hours.data.Q7HAssetIO.open(context, path).bufferedReader(Charsets.UTF_8).use { stream ->
                 val json = JSONObject(stream.readText())
                 require(json.getInt("page") == page) { "Mismatched QPC page number in $path" }
                 val lines = json.getJSONArray("lines")
@@ -412,7 +438,7 @@ private class QpcFontCache(private val context: Context) {
     fun get(page: Int, tajweed: Boolean): Typeface? {
         val path = "$QPC_ROOT/fonts/${if (tajweed) "v4" else "v2"}/p$page.ttf"
         synchronized(cache) { cache[path]?.let { return it } }
-        val font = runCatching { Typeface.createFromAsset(context.assets, path) }
+        val font = runCatching { raf.console.quran7hours.data.Q7HAssetIO.typeface(context, path) }
             .onFailure { Log.e(LOG_TAG, "Cannot load font $path", it) }
             .getOrNull() ?: return null
         synchronized(cache) { cache[path] = font }

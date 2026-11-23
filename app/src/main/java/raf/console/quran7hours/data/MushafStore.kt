@@ -85,7 +85,7 @@ class MushafStore(private val context: Context) {
         class Packaged(val path: String) : Source("assets/$path")
         class Disk(val file: File) : Source(file.absolutePath)
         fun open(context: Context): InputStream = when(this) {
-            is Packaged -> context.assets.open(path, AssetManager.ACCESS_STREAMING)
+            is Packaged -> Q7HAssetIO.open(context, path)
             is Disk -> file.inputStream()
         }
     }
@@ -93,7 +93,18 @@ class MushafStore(private val context: Context) {
     // packaged assets and private extraction destinations; never assume a ZIP's root
     // folder was stripped by the installer.
     private fun candidates(kind: Variant, number: String): Sequence<Source> = sequence {
-        val roots = listOfNotNull(context.filesDir, context.noBackupFilesDir,
+        // Current release layout is known exactly. Try the canonical WebP from
+        // the compact index first; the old fallback supports previous installs.
+        val primary = folderAliases(kind).map { "$it/$number.webp" }
+        val installedRoot = AssetPackManager.storageRoot(context)
+        for (relative in primary) {
+            val disk = File(installedRoot, relative)
+            if (disk.isFile && disk.length() > 0L) yield(Source.Disk(disk))
+            else if (Q7HPackedAssetStore.contains(context, relative)) {
+                yield(Source.Packaged(relative))
+            }
+        }
+        val roots = listOfNotNull(AssetPackManager.storageRoot(context), context.filesDir, context.noBackupFilesDir,
             context.getExternalFilesDir(null))
         val prefixes = listOf("", "assets/", "mushaf/", "images/", "quran/", "q7h_assets/")
         for (folder in folderAliases(kind)) {
