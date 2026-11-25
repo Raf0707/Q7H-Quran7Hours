@@ -21,8 +21,12 @@ import raf.console.quran7hours.data.LearningDatabase
 internal fun Q7HGraphicNotesDrawer(db: LearningDatabase, onOpenGraphic: (Int) -> Unit) {
     var refresh by remember { mutableIntStateOf(0) }
     Column(Modifier.fillMaxSize()) {
-            val graphicPages by produceState<List<Pair<Int,Int>>?>(null,db,refresh) {
-                value = withContext(Dispatchers.IO) { db.graphicPageCounts() }
+            var graphicPages by remember(db, refresh) { mutableStateOf<List<Pair<Int,Int>>?>(null) }
+            var loadError by remember(db, refresh) { mutableStateOf<String?>(null) }
+            LaunchedEffect(db, refresh) {
+                try { graphicPages = withContext(Dispatchers.IO) { db.graphicPageCounts() } }
+                catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                catch (failure: Exception) { loadError = failure.localizedMessage ?: "Не удалось загрузить заметки" }
             }
             Row(Modifier.fillMaxWidth().padding(12.dp),verticalAlignment=Alignment.CenterVertically){
                 Text("Страницы с пометками: ${graphicPages?.size ?: "…"}",
@@ -31,10 +35,11 @@ internal fun Q7HGraphicNotesDrawer(db: LearningDatabase, onOpenGraphic: (Int) ->
                     Icon(Icons.Default.Refresh,"Обновить список")
                 }
             }
-            if (graphicPages == null) {
-                Box(Modifier.fillMaxWidth().padding(20.dp), contentAlignment=Alignment.Center) {
-                    CircularProgressIndicator()
-                }
+            if (loadError != null) {
+                Text(loadError.orEmpty(), Modifier.padding(16.dp), color=MaterialTheme.colorScheme.error)
+                TextButton(onClick={refresh++}) { Text("Повторить") }
+            } else if (graphicPages == null) {
+                Q7HDrawerLoading("Загрузка графических заметок…", Modifier.weight(1f))
             } else if (graphicPages!!.isEmpty()) {
                 Text("Графических пометок пока нет.",modifier=Modifier.padding(16.dp),
                     color=MaterialTheme.colorScheme.onSurfaceVariant)

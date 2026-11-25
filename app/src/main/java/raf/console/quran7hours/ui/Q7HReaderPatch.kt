@@ -99,12 +99,13 @@ internal object Q7HAyahCategoryStore {
         val old = ctx.applicationContext.getSharedPreferences(OLD, Context.MODE_PRIVATE)
             .getStringSet("keys", emptySet()).orEmpty()
         val props = ctx.applicationContext.getSharedPreferences(NEW, Context.MODE_PRIVATE)
-        val all = old + props.all.keys
+        val properties = props.all
+        val all = old + properties.keys
         for (item in all) {
             val s = item.substringBefore(':').toIntOrNull()
             val a = item.substringAfter(':').toIntOrNull()
             if (s == null || a == null || !raf.console.quran7hours.data.QuranCatalog.isValidAyah(s,a)) continue
-            val raw = props.all[item]
+            val raw = properties[item]
             val ids: Set<Long> = when (raw) {
                 is Long -> setOf(raw).filter { it > 0L }.toSet()
                 is String -> raw.split(',').mapNotNull { it.toLongOrNull() }.filter { it > 0L }.toSet()
@@ -114,6 +115,7 @@ internal object Q7HAyahCategoryStore {
         }
         loaded = true
     }
+    fun ensureLoaded(ctx: Context) { load(ctx) }
     fun contains(ctx: Context, s: Int, a: Int): Boolean { load(ctx); return entries.containsKey(key(s,a)) }
     fun typeIds(ctx: Context, s: Int, a: Int): Set<Long> { load(ctx); return entries[key(s,a)].orEmpty() }
     fun list(ctx: Context): List<Pair<Int,Int>> {
@@ -140,6 +142,15 @@ internal object Q7HAyahCategoryStore {
         if (updated.isEmpty()) entries.remove(k) else entries[k] = updated.toSet()
         persist(ctx)
     }
+    fun removeCategory(ctx: Context, s: Int, a: Int, id: Long) {
+        load(ctx)
+        val k = key(s,a)
+        val old = entries[k].orEmpty()
+        if (id !in old) return
+        val updated = old - id
+        if (updated.isEmpty()) entries.remove(k) else entries[k] = updated
+        persist(ctx)
+    }
     fun remove(ctx: Context, s: Int, a: Int) {
         load(ctx)
         entries.remove(key(s,a))
@@ -148,7 +159,9 @@ internal object Q7HAyahCategoryStore {
     fun removeType(ctx: Context, id: Long) {
         load(ctx)
         entries.keys.toList().forEach { k ->
-            val updated = entries[k].orEmpty() - id
+            val previous = entries[k].orEmpty()
+            if (id !in previous) return@forEach
+            val updated = previous - id
             if (updated.isEmpty()) entries.remove(k) else entries[k] = updated
         }
         persist(ctx)
@@ -162,17 +175,15 @@ internal fun Q7HAyahCategoryPopup(
     database: LearningDatabase, onTypesChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
-    var types by remember(database) { mutableStateOf<List<BookmarkType>>(emptyList()) }
+    val types by database.bookmarkTypesFlow.collectAsState()
     val scope = rememberCoroutineScope()
-    LaunchedEffect(database, expanded) {
-        if (expanded) types = withContext(Dispatchers.IO) { database.types() }
-    }
     var editing by remember { mutableStateOf<BookmarkType?>(null) }
     var creating by remember { mutableStateOf(false) }
     val selected = Q7HAyahCategoryStore.typeIds(context,surah,ayah)
     LearningBookmarkMenu(
         expanded=expanded, page=0, types=types, bookmarks=emptyList(),
         selectedTypeIds=selected, showDeleteOverride=Q7HAyahCategoryStore.contains(context,surah,ayah),
+        primaryKey=Q7HBookmarkPrimary.ayah(surah,ayah),
         titleOverride="Закладки · аят $surah:$ayah",
         onDismiss=onDismiss,
         onToggle={ type -> Q7HAyahCategoryStore.assign(context,surah,ayah,type.id);onDismiss() },
@@ -191,11 +202,11 @@ internal fun Q7HAyahCategoryPopup(
                     val result = runCatching {
                         withContext(Dispatchers.IO) {
                             val id = database.saveType(oldId,name,purpose,color,icon)
-                            id to database.types()
+                            database.types()
+                            id
                         }
                     }
-                    result.onSuccess { (id, updated) ->
-                        types = updated
+                    result.onSuccess { id ->
                         onTypesChanged()
                         if(oldId==null) Q7HAyahCategoryStore.assign(context,surah,ayah,id)
                     }.onFailure { android.util.Log.e("Q7HBookmark", "Cannot save ayah category",it) }
@@ -210,9 +221,8 @@ internal fun Q7HAyahCategoryPopup(
                             database.types()
                         }
                     }
-                    result.onSuccess { updated ->
+                    result.onSuccess {
                         Q7HAyahCategoryStore.removeType(context,item.id)
-                        types=updated
                         onTypesChanged()
                     }.onFailure { android.util.Log.e("Q7HBookmark", "Cannot delete ayah category",it) }
                 }

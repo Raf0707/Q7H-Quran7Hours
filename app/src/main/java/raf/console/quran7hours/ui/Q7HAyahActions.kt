@@ -19,11 +19,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import raf.console.quran7hours.data.QuranCatalog
 import raf.console.quran7hours.data.QuranNavigationIndex
 import raf.console.quran7hours.data.QuranNavigationPageSource
 import raf.console.quran7hours.data.Q7HSurahTitles
 import raf.console.quran7hours.data.LearningDatabase
+import raf.console.quran7hours.data.q7hMatchesBookmarkFilter
 import androidx.compose.ui.graphics.Color
 
 /** Persistent, independent ayah bookmarks. Existing page bookmarks are not modified. */
@@ -104,9 +108,11 @@ internal fun Q7HAyahActions(
     val saved = Q7HAyahBookmarks.contains(context,content.surah,content.ayah)
     // Shared in-memory snapshot is loaded on IO during reader startup. Each
     // verse card must NOT issue its own Room query while scrolling.
-    var bookmarkTypes by remember(database) { mutableStateOf(database.typesSnapshot()) }
+    val bookmarkTypes by database.bookmarkTypesFlow.collectAsState()
     val markIds = Q7HAyahCategoryStore.typeIds(context,content.surah,content.ayah)
-    val primaryMark = bookmarkTypes.firstOrNull { it.id in markIds }
+    val assigned = remember(bookmarkTypes,markIds) { bookmarkTypes.filter { it.id in markIds } }
+    val primaryKey = Q7HBookmarkPrimary.ayah(content.surah,content.ayah)
+    val primaryMark = Q7HBookmarkPrimary.primary(context, primaryKey, assigned)
     fun execute(action: Q7HVerseAction) {
         expanded = false
         when(action) {
@@ -128,7 +134,7 @@ internal fun Q7HAyahActions(
     Row(modifier,verticalAlignment=Alignment.CenterVertically) {
         IconButton(onClick={execute(quick)}) {
             if(quick==Q7HVerseAction.BOOKMARK && primaryMark!=null) {
-                LearningBookmarkIcon(primaryMark.icon,Color(primaryMark.color.toInt()))
+                Q7HBookmarkStack(assigned, primaryMark)
             } else {
                 Icon(when(quick) {
                     Q7HVerseAction.BOOKMARK -> if(saved) Icons.Default.Bookmark else Icons.Default.BookmarkBorder
@@ -148,8 +154,7 @@ internal fun Q7HAyahActions(
         }
     }
     Q7HAyahCategoryPopup(content.surah,content.ayah,bookmarkPopup,
-        onDismiss={bookmarkPopup=false},database=database,
-        onTypesChanged={ bookmarkTypes = database.typesSnapshot() })
+        onDismiss={bookmarkPopup=false},database=database)
     if(composition!=null) Q7HVerseComposer(content,composition!!,onClose={composition=null})
 }
 
@@ -227,49 +232,107 @@ internal fun Q7HQuickActionSettings() {
 internal fun Q7HAyahBookmarksDrawer(
     onOpen:(Int,Int)->Unit,
     onNote:(Int,Int)->Unit,
-    database: LearningDatabase
+    database: LearningDatabase,
+    selectedTypes: Set<Long> = emptySet(),
+    descending: Boolean = false
 ) {
-    val context = LocalContext.current
-    val entries = Q7HAyahBookmarks.list(context)
-    val types by produceState<List<raf.console.quran7hours.data.BookmarkType>>(
-        emptyList(), database
-    ) {
-        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { database.types() }
+    val context = LocalContext.current.applicationContext
+    // Capture the observable category snapshot on Main; sort/filter a plain list on Default.
+    val snapshot by remember(context) {
+        derivedStateOf { Q7HAyahBookmarks.list(context).map { (s,a) ->
+            Triple(s, a, Q7HAyahCategoryStore.typeIds(context,s,a))
+        } }
     }
-    val pages by produceState<QuranNavigationPageSource?>(null, context.applicationContext) {
-        value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context.applicationContext)
+    var entries by remember(snapshot, selectedTypes, descending) {
+        mutableStateOf<List<Triple<Int, Int, Set<Long>>>?>(null)
+    }
+    LaunchedEffect(snapshot, selectedTypes, descending) {
+        entries = withContext(Dispatchers.Default) {
+            snapshot.filter { q7hMatchesBookmarkFilter(it.third, selectedTypes) }
+                .let { if (descending) it.asReversed() else it }
+        }
+    }
+    val types by database.bookmarkTypesFlow.collectAsState()
+    var sourceError by remember(context) { mutableStateOf<String?>(null) }
+    var sourceRetry by remember(context) { mutableIntStateOf(0) }
+    val pages by produceState<QuranNavigationPageSource?>(
+        raf.console.quran7hours.data.Q7HNavigationCatalogCache.cachedSource(), context, sourceRetry
+    ) {
+        sourceError = null
+        try { value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context) }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (failure: Exception) { sourceError = failure.localizedMessage ?: "Не удалось загрузить каталог" }
     }
     Column(Modifier.fillMaxSize()) {
-        Text("Закладки по аятам (${entries.size})",Modifier.padding(14.dp),style=MaterialTheme.typography.titleMedium)
-        if(entries.isEmpty()) Text("Закладок по аятам пока нет.",Modifier.padding(14.dp))
-        LazyColumn(modifier=Modifier.weight(1f),contentPadding=PaddingValues(10.dp)) {
-            items(entries,key={"${it.first}:${it.second}"}) { (surah,ayah) ->
+        val rows = entries
+        if (sourceError != null) {
+            Text(sourceError.orEmpty(), Modifier.padding(16.dp), color=MaterialTheme.colorScheme.error)
+            TextButton(onClick={sourceRetry++}) { Text("Повторить") }
+            return@Column
+        }
+        if (rows == null || (rows.isNotEmpty() && pages == null)) {
+            Q7HDrawerLoading("Загрузка закладок…", Modifier.weight(1f))
+            return@Column
+        }
+        Text("Закладки по аятам (${rows.size})",Modifier.padding(start=16.dp,end=16.dp,top=14.dp,bottom=8.dp),style=MaterialTheme.typography.titleMedium)
+        if(rows.isEmpty()) {
+            Text(if (selectedTypes.isEmpty()) "Закладок по аятам пока нет." else "Нет аятов с выбранными закладками.",Modifier.padding(16.dp),color=MaterialTheme.colorScheme.onSurfaceVariant)
+            return@Column
+        }
+        LazyColumn(modifier=Modifier.weight(1f),
+            contentPadding=PaddingValues(start=10.dp,end=10.dp,top=4.dp,bottom=24.dp),
+            verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            items(rows,key={"${it.first}:${it.second}"}) { (surah,ayah,ids) ->
+                var pagePending by remember(surah,ayah,pages) { mutableStateOf(true) }
                 val page by produceState<Int?>(null, surah, ayah, pages) {
-                    value=pages?.pageOf(QuranNavigationIndex.Ref(surah,ayah))
+                    try { value=withContext(Dispatchers.IO) { pages?.pageOf(QuranNavigationIndex.Ref(surah,ayah)) } }
+                    catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                    catch (_: Exception) { value=null }
+                    finally { pagePending=false }
                 }
                 val pos=remember(surah,ayah) {
                     QuranNavigationIndex.position(QuranNavigationIndex.Ref(surah,ayah))
                 }
-                ElevatedCard(Modifier.fillMaxWidth().padding(vertical=4.dp)) {
-                    Row(Modifier.fillMaxWidth().padding(8.dp),verticalAlignment=Alignment.CenterVertically) {
-                        TextButton(onClick={onOpen(surah,ayah)},modifier=Modifier.weight(1f)) {
-                            Column {
-                                Text("Сура $surah. ${QuranCatalog.surahNames.getOrNull(surah-1).orEmpty()}")
-                                Text(Q7HSurahTitles.translation(surah),style=MaterialTheme.typography.labelSmall)
-                                Text("Аят $ayah · стр. ${page ?: "…"}",style=MaterialTheme.typography.labelSmall)
-                                Text("Джуз ${pos.juz}, ${pos.juzQuarter}/4 · Хизб ${pos.hizb}, ${pos.hizbHalf}/2",
-                                    style=MaterialTheme.typography.labelSmall)
-                                page?.let { Text("Манзиль ${pages?.v4?.segmentForPage(QuranCatalog.Segment.MANZIL,it) ?: 1}",
-                                    style=MaterialTheme.typography.labelSmall) }
+                val assigned = remember(types, ids) { types.filter { it.id in ids } }
+                val primaryKey = Q7HBookmarkPrimary.ayah(surah,ayah)
+                val primary = Q7HBookmarkPrimary.primary(context, primaryKey, assigned)
+                Card(modifier=Modifier.fillMaxWidth()) {
+                    Row(Modifier.fillMaxWidth().padding(start=12.dp,end=4.dp,top=10.dp,bottom=10.dp),
+                        verticalAlignment=Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f).clickable { onOpen(surah,ayah) },
+                            verticalArrangement=Arrangement.spacedBy(5.dp)) {
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                Q7HBookmarkPrimaryPicker(assigned, primaryKey)
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("Сура $surah. ${QuranCatalog.surahNames.getOrNull(surah-1).orEmpty()}",
+                                        style=MaterialTheme.typography.titleMedium,fontWeight=FontWeight.SemiBold)
+                                    primary?.let { Text(it.name,style=MaterialTheme.typography.labelMedium,color=Color(it.color.toInt())) }
+                                }
+                            }
+                            Text(Q7HSurahTitles.translation(surah),style=MaterialTheme.typography.bodySmall,
+                                color=MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Аят $ayah · стр. ${page?.toString() ?: if (pagePending) "…" else "—"}",style=MaterialTheme.typography.bodySmall,
+                                color=MaterialTheme.colorScheme.onSurfaceVariant)
+                            if (pagePending) LinearProgressIndicator(Modifier.fillMaxWidth())
+                            Text("Джуз ${pos.juz}, ${pos.juzQuarter}/4 · Хизб ${pos.hizb}, ${pos.hizbHalf}/2" +
+                                (page?.let { " · Манзиль ${pages?.v4?.segmentForPage(QuranCatalog.Segment.MANZIL,it) ?: 1}" } ?: ""),
+                                style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(verticalAlignment=Alignment.CenterVertically) {
+                                Text("Открыть аят",style=MaterialTheme.typography.labelMedium,color=MaterialTheme.colorScheme.primary)
+                                Spacer(Modifier.width(4.dp))
+                                Icon(Icons.Default.ChevronRight,null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.primary)
                             }
                         }
-                        val selectedTypes = Q7HAyahCategoryStore.typeIds(context,surah,ayah)
-                        types.filter { it.id in selectedTypes }.take(3).forEach { mark ->
-                            LearningBookmarkIcon(mark.icon,Color(mark.color.toInt()),Modifier.size(21.dp))
-                        }
-                        IconButton(onClick={onNote(surah,ayah)}){Icon(Icons.Default.NoteAdd,"Заметка")}
-                        IconButton(onClick={Q7HAyahCategoryStore.remove(context,surah,ayah)}) {
-                            Icon(Icons.Default.DeleteOutline,"Удалить закладку, сохранить заметку")
+                        Column(horizontalAlignment=Alignment.CenterHorizontally) {
+                            IconButton(onClick={onNote(surah,ayah)}){Icon(Icons.Default.NoteAdd,"Заметка")}
+                            IconButton(onClick={
+                                if (primary != null) Q7HAyahCategoryStore.removeCategory(context,surah,ayah,primary.id)
+                                else Q7HAyahCategoryStore.remove(context,surah,ayah)
+                            }) {
+                                Icon(Icons.Default.DeleteOutline, primary?.let { "Удалить основную закладку: ${it.name}" }
+                                    ?: "Удалить закладку, сохранить заметку")
+                            }
                         }
                     }
                 }

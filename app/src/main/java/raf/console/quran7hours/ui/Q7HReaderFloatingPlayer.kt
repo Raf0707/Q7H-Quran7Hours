@@ -248,18 +248,20 @@ internal fun Q7HReaderFloatingPlayer(
                                     if (enabled.isEmpty()) personEditor=true
                                     else {
                                         if(preferred!=null) prefs.reciterBeforeAllMode=preferred.repository
-                                        prefs.personNeedsFirstPlay=!playback.playing
+                                        val reading=q7hAyahInProgress(controller, playback)
+                                        prefs.personNeedsFirstPlay=!reading
                                         onEndMode(nextMode)
-                                        if(enabled.first().repository!=selectedReciter)
+                                        if(!reading && enabled.first().repository!=selectedReciter)
                                             onReciter(enabled.first().repository)
                                     }
                                 } else if(endMode==AyahEndMode.ALL_RECITERS) {
                                     val original=reciters.firstOrNull {
                                         it.repository==prefs.reciterBeforeAllMode
                                     }
+                                    val reading = q7hAyahInProgress(controller, playback)
                                     onEndMode(nextMode)
                                     prefs.personNeedsFirstPlay=false
-                                    if(original!=null) onReciter(original.repository)
+                                    if(original!=null && !reading) onReciter(original.repository)
                                     prefs.reciterBeforeAllMode=""
                                 } else onEndMode(nextMode)
                             },modifier=Modifier.size(30.dp).then(

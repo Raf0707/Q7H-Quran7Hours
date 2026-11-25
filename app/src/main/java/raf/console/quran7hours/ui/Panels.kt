@@ -366,6 +366,10 @@ internal fun TafsirPanel(
     onNext: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    var miniPlayerVisible by rememberSaveable { mutableStateOf(true) }
+    fun playVerseAndShow(surah: Int, ayah: Int) {
+        miniPlayerVisible=true; onPlayVerse(surah, ayah)
+    }
     // The diary and Tafsir share ONE prepared QPC page (verses, introductions,
     // page typefaces). No Unicode text is displayed while QPC is still loading.
     val prepared by produceState<QpcPreparedPage?>(null, page, store) {
@@ -421,10 +425,12 @@ internal fun TafsirPanel(
         onDismiss={showAyahRange=false},
         onStart={s,a,es,ea,mode ->
             showAyahRange=false
+            miniPlayerVisible=true
             onPlayRange(s,a,es,ea,mode)
         }
     )
-    Column(modifier = Modifier.fillMaxSize().padding(horizontal = 14.dp)) {
+    Column(modifier = Modifier.fillMaxSize()) {
+        Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 14.dp)) {
         if (!bottomNavEnabled) Row(modifier=Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
             TextButton(onClick={showAyahRange=true}) {
                 Icon(Icons.Default.Tune,contentDescription=null)
@@ -494,7 +500,7 @@ internal fun TafsirPanel(
             if (page == 1) {
                 item(key = "istiaza-basmala", contentType = "preface") {
                     IstiazaBasmalaCard(
-                        onPlay = onPlayPreface,
+                        onPlay = { part -> miniPlayerVisible=true; onPlayPreface(part) },
                         playing = PrefacePart.entries.firstOrNull { part ->
                             playback.playing && playback.mediaId == "preface:${part.name}"
                         }
@@ -538,7 +544,7 @@ internal fun TafsirPanel(
                                 selectedReciter = selectedReciter, onReciter = onReciter,
                                 prefs = prefs,
                                 endMode = endMode, onEndMode = onEndMode,
-                                onPlay = { onPlayVerse(verse.surah, verse.ayah) },
+                                onPlay = { playVerseAndShow(verse.surah, verse.ayah) },
                                 playOnly = true
                             )
                             val verseWords = dictionaries[verse.surah to verse.ayah].orEmpty()
@@ -643,21 +649,28 @@ internal fun TafsirPanel(
             } // forEachIndexed
         }
     }
+        } // padded reading area; player uses the full available width
         val tafsirPlayerTarget = q7hAyahMiniTarget(verses.orEmpty(), playback)
-        if (tafsirPlayerTarget != null) {
+        if (miniPlayerVisible && tafsirPlayerTarget != null) {
             Q7HAyahMiniPlayer(
                 target = tafsirPlayerTarget,
                 playback = playback, controller = controller, prefs = prefs,
                 reciters = reciters, reciterError = reciterError,
                 selectedReciter = selectedReciter, onReciter = onReciter,
                 endMode = endMode, onEndMode = onEndMode,
-                onPlayVerse = onPlayVerse
+                onPlayVerse = ::playVerseAndShow,
+                onClose = {
+                    miniPlayerVisible=false
+                    q7hClosePanelAyahPlayer(context, SheetSection.TAFSIR, controller, prefs)
+                }
             )
         }
-        Q7HRangeBelowPlayer(SheetSection.TAFSIR,playback,controller)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (!bottomNavEnabled) Q7HPanelFooter(page,SheetSection.TAFSIR,onPrevious,onNext,onNavigate,
-            onPanelClose,onPanelSection)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp)) {
+            if (miniPlayerVisible) Q7HRangeBelowPlayer(SheetSection.TAFSIR,playback,controller)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (!bottomNavEnabled) Q7HPanelFooter(page,SheetSection.TAFSIR,onPrevious,onNext,onNavigate,
+                onPanelClose,onPanelSection)
+        }
     }
 }
 /** A zero-ayah (surah introduction) from the *same* Azan.ru page JSON.
@@ -755,16 +768,19 @@ internal fun AyahWordDictionary(
             ) {
                 TextButton(
                     onClick = { expanded = !expanded },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
                 ) {
-                    Icon(Icons.Default.MenuBook, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
+                    Icon(Icons.Default.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text("Словарь аята", modifier = Modifier.weight(1f), textAlign = TextAlign.Start,
-                        fontSize = dictionaryTranslationSp.sp)
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 13.sp),
+                        maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
                     Text(if (words.isNotEmpty()) russianWordCount(words.size) else "—",
-                        style = MaterialTheme.typography.labelMedium)
+                        fontSize = 12.sp, maxLines = 1)
                     Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                        contentDescription = if (expanded) "Свернуть словарь" else "Раскрыть словарь")
+                        contentDescription = if (expanded) "Свернуть словарь" else "Раскрыть словарь",
+                        modifier = Modifier.size(18.dp))
                 }
             }
             if (expanded) {
@@ -844,7 +860,8 @@ internal fun AyahAudioControls(
     playOnly: Boolean = false,
     miniMode: Boolean = false,
     onPreviousVerse: (() -> Unit)? = null,
-    onNextVerse: (() -> Unit)? = null
+    onNextVerse: (() -> Unit)? = null,
+    onClose: (() -> Unit)? = null
 ) {
     val idParts = playback.mediaId.split(':')
     val isCurrent = idParts.size >= 3 && idParts[0] == "ayah" &&
@@ -859,11 +876,13 @@ internal fun AyahAudioControls(
     val reciterKeyboard = LocalSoftwareKeyboardController.current
     var reciterMenu by remember { mutableStateOf(false) }
     var personEditor by remember { mutableStateOf(false) }
-    var dragging by remember { mutableStateOf(false) }
-    var fraction by remember { mutableFloatStateOf(0f) }
+    var dragging by remember(playback.mediaId, controller) { mutableStateOf(false) }
+    var fraction by remember(playback.mediaId, controller) { mutableFloatStateOf(0f) }
     val duration = playback.durationMs
     val position = playback.positionMs
-    val shownFraction = if (dragging) fraction else if (isCurrent && duration > 0)
+    val hasProgress = (isCurrent || (miniMode && playback.mediaId.startsWith("preface:"))) && duration > 0L
+    val canSeek = hasProgress && playback.seekable && controller != null
+    val shownFraction = if (dragging && canSeek) fraction else if (hasProgress)
         (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
     // The recorder's current mediaId is NEVER the user's saved reciter preference.
     // GitHub repo aliases are recognized without depending on their position in the list.
@@ -890,9 +909,9 @@ internal fun AyahAudioControls(
     }
     val miniRtl = miniMode && miniDirection.rtl(Q7HSliderKeys.AYAH_MINI)
     Row(
-        modifier=if(miniMode) Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()) else Modifier,
+        modifier=if(miniMode) Modifier.fillMaxWidth() else Modifier,
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (miniMode) 0.dp else 2.dp)
     ) {
         IconButton(onClick = {
             // When the service has advanced to another reciter, pausing must NOT
@@ -908,7 +927,8 @@ internal fun AyahAudioControls(
                     } else onPlay() // MainActivity uses selectedReciter, not the temporary service voice.
                 } else controller?.play() // Resume the CURRENT voice in the 43-reciter series.
             } else onPlay()
-        }, enabled = reciters.isNotEmpty()) {
+        }, enabled = reciters.isNotEmpty(),
+            modifier = if (miniMode) Modifier.size(40.dp) else Modifier) {
             Icon(if (isCurrent && playback.playing) Icons.Default.Pause else Icons.Default.PlayArrow,
                 if (isCurrent && playback.playing) "Пауза аята $surah:$ayah" else "Слушать аят $surah:$ayah",
                 tint = MaterialTheme.colorScheme.primary)
@@ -916,7 +936,7 @@ internal fun AyahAudioControls(
         if (playOnly) return@Row
         if (miniMode) {
             val first = if (miniRtl) onNextVerse else onPreviousVerse
-            if (first != null) IconButton(onClick = first, modifier = Modifier.size(36.dp)) {
+            IconButton(onClick = { first?.invoke() }, enabled = first != null, modifier = Modifier.size(36.dp)) {
                 Icon(if (miniRtl) Icons.Default.SkipNext else Icons.Default.SkipPrevious,
                     contentDescription = if (miniRtl) "Следующий аят" else "Предыдущий аят")
             }
@@ -931,14 +951,17 @@ internal fun AyahAudioControls(
                 else androidx.compose.ui.unit.LayoutDirection.Ltr) {
                 Slider(value = shownFraction, onValueChange = { fraction = it; dragging = true },
                     onValueChangeFinished = {
-                        if (duration > 0) controller?.seekTo((fraction * duration).roundToLong())
+                        // A NEXT/PERSON transition during a drag must not seek the new recording.
+                        if (dragging && canSeek && controller?.currentMediaItem?.mediaId == playback.mediaId) {
+                            controller?.seekTo((fraction * duration).roundToLong().coerceIn(0L, duration))
+                        }
                         dragging = false
-                    }, enabled = duration > 0,
-                    modifier = Modifier.width(if(miniMode) 62.dp else 86.dp))
+                    }, enabled = canSeek,
+                    modifier = if (miniMode) Modifier.weight(1f) else Modifier.width(86.dp))
             }
             if (miniMode) {
                 val second = if (miniRtl) onPreviousVerse else onNextVerse
-                if (second != null) IconButton(onClick = second, modifier = Modifier.size(36.dp)) {
+                IconButton(onClick = { second?.invoke() }, enabled = second != null, modifier = Modifier.size(36.dp)) {
                     Icon(if (miniRtl) Icons.Default.SkipPrevious else Icons.Default.SkipNext,
                         contentDescription = if (miniRtl) "Предыдущий аят" else "Следующий аят")
                 }
@@ -961,10 +984,13 @@ internal fun AyahAudioControls(
                             personEditor = true
                         } else {
                             if (preferred != null) prefs.reciterBeforeAllMode = preferred.repository
-                            prefs.personNeedsFirstPlay = !playback.playing
+                            val reading = q7hAyahInProgress(controller, playback)
+                            prefs.personNeedsFirstPlay = !reading
                             onEndMode(nextMode)
-                            if (idParts.getOrNull(3) != selectedForPerson.first().repository ||
-                                selectedReciter != selectedForPerson.first().repository) {
+                            // The service owns the handoff at the natural end of the ayah.
+                            // No reciter callback while playing: it replaces the current item.
+                            if (!reading && (idParts.getOrNull(3) != selectedForPerson.first().repository ||
+                                selectedReciter != selectedForPerson.first().repository)) {
                                 onReciter(selectedForPerson.first().repository)
                             }
                         }
@@ -973,12 +999,11 @@ internal fun AyahAudioControls(
                     endMode == AyahEndMode.ALL_RECITERS -> {
                         val original = findReciter(prefs.reciterBeforeAllMode)
                             ?: preferredForPerson()
-                        onEndMode(nextMode) // Set the new mode BEFORE restarting its audio.
+                        val reading = q7hAyahInProgress(controller, playback)
+                        onEndMode(nextMode)
                         prefs.personNeedsFirstPlay = false
-                        if (original != null) {
-                            // This callback also resets the current Media3 track if playing.
-                            onReciter(original.repository)
-                        }
+                        // During PERSON -> N the service restores the voice only at the natural end.
+                        if (original != null && !reading) onReciter(original.repository)
                         prefs.reciterBeforeAllMode = ""
                     }
                     else -> onEndMode(nextMode)
@@ -1044,6 +1069,11 @@ internal fun AyahAudioControls(
                     onReciter(reciter.repository)
                 }
             )
+        }
+        if (onClose != null) {
+            IconButton(onClick=onClose, modifier=Modifier.size(36.dp)) {
+                Icon(Icons.Default.Close, "Закрыть плеер и остановить аудио", modifier=Modifier.size(20.dp))
+            }
         }
     }
     if (personEditor) Q7HPersonReciterEditor(reciters) { personEditor = false }
@@ -1352,6 +1382,8 @@ fun SettingsPanel(
         HorizontalDivider()
         Q7HAdditionalReaderSettings()
         HorizontalDivider()
+        Q7HJumpNavigationSettings(prefs)
+        HorizontalDivider()
 
                 }
                 "actions" -> {
@@ -1380,8 +1412,8 @@ private data class Q7HTajweedLegendRule(
 private val q7hTajweedLegendRules = listOf(
     Q7HTajweedLegendRule(Color(0xFF999999), "Не произносится"),
     Q7HTajweedLegendRule(Color(0xFFDED537), "Мадд — удлинение (2 хараката)"),
-    Q7HTajweedLegendRule(Color(0xFFFE7D03), "Мадд мунфасыль — раздельное удлинение (2, 4 или 6 харакатов)"),
-    Q7HTajweedLegendRule(Color(0xFFFF4D8E), "Мадд муттасыль — слитное удлинение (4–5 харакатов)"),
+    Q7HTajweedLegendRule(Color(0xFFFE7D03), "Мадд жаиз — допустимое удлинение (2, 4 или 6 харакатов)"),
+    Q7HTajweedLegendRule(Color(0xFFFF4D8E), "Мадд важиб — обязательное удлинение (4–5 харакатов)"),
     Q7HTajweedLegendRule(Color(0xFFE30000), "Мадд лазим — обязательное удлинение (6 харакатов)"),
     Q7HTajweedLegendRule(Color(0xFF26B55D), "Гунна и ихфа — носовое звучание (удлинение на 2 хараката)"),
     Q7HTajweedLegendRule(Color(0xFF00DEFF), "Калькаля — отрывистый отзвук"),
@@ -1436,6 +1468,7 @@ private fun Q7HTajweedColorLegend(dark: Boolean) {
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        Q7HTajweedReference()
     }
 }
 

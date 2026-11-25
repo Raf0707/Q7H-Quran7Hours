@@ -54,3 +54,7 @@ internal object Q7HPersonQueue {
         prefs.edit().putString(KEY, array.toString()).apply()
     }
 }
+
+/** A reading already in progress counts only if it belongs to the first chosen voice. */
+internal fun q7hPersonEntryStartIndex(order: List<String>, finishedRepository: String, failed: Boolean): Int =
+    if (!failed && order.firstOrNull() == finishedRepository) 1 else 0

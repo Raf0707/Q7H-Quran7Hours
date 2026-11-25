@@ -26,7 +26,6 @@ import androidx.compose.ui.unit.LayoutDirection
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.first
 import android.content.Context
 import java.util.concurrent.ConcurrentHashMap
@@ -42,6 +41,7 @@ import raf.console.quran7hours.data.CatalogDetails
 import raf.console.quran7hours.data.QuranCatalog
 import raf.console.quran7hours.data.QuranNavigationIndex
 import raf.console.quran7hours.data.QuranNavigationPageSource
+import raf.console.quran7hours.data.UserPreferences
 
 private typealias Ref = QuranNavigationIndex.Ref
 
@@ -251,12 +251,26 @@ private fun NavigationNodes(
     val expanded = remember(kind, mode) { mutableStateMapOf<String, Boolean>() }
     // An immutable snapshot is passed to IO; no mutable Compose state crosses threads.
     val expandedKeys = expanded.filterValues { it }.keys.toSet()
-    val initialRows = remember(roots) { roots.map { VisibleNavRow(it, 0, it.key) } }
-    val visibleRows by produceState(initialRows, roots, mode, expandedKeys, pages) {
-        value = withContext(Dispatchers.IO) {
-            buildVisibleNavigation(roots, mode, expandedKeys, pages, starts)
-        }
+    var preparedRows by remember(roots, mode, pages) {
+        mutableStateOf<List<VisibleNavRow>?>(null)
     }
+    var completedKeys by remember(roots, mode, pages) { mutableStateOf<Set<String>?>(null) }
+    var rowsBusy by remember(roots, mode, expandedKeys, pages) { mutableStateOf(true) }
+    var rowsError by remember(roots, mode, expandedKeys, pages) { mutableStateOf<String?>(null) }
+    LaunchedEffect(roots, mode, expandedKeys, pages) {
+        try {
+            preparedRows = withContext(Dispatchers.IO) {
+                buildVisibleNavigation(roots, mode, expandedKeys, pages, starts)
+            }
+            completedKeys = expandedKeys
+        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (failure: Exception) {
+            rowsError = failure.localizedMessage ?: "Не удалось загрузить содержание"
+            completedKeys = expandedKeys
+        }
+        finally { rowsBusy = false }
+    }
+    val visibleRows = preparedRows.orEmpty()
     val state = rememberLazyListState()
 
     // Re-opening Contents repositions the list even if the page number did not change.
@@ -271,19 +285,22 @@ private fun NavigationNodes(
             expanded.clear()
             focus.expandedKeys.forEach { expanded[it] = true }
         }
-        val rows = withTimeoutOrNull(1800L) {
-            snapshotFlow { visibleRows }.first { result ->
-                result.any { it.uniqueKey == focus.targetKey }
-            }
-        } ?: visibleRows
+        // Wait for the actual prepared rows, not an arbitrary timeout on slower phones.
+        val rows = snapshotFlow {
+            if (completedKeys == expanded.filterValues { it }.keys.toSet()) preparedRows.orEmpty() else null
+        }.first { it != null }.orEmpty()
         val index = rows.indexOfFirst { it.uniqueKey == focus.targetKey }
             .takeIf { it >= 0 }
             ?: rows.indexOfFirst { it.node.kind == kind && matchesCurrent(it.node, targetPage, targetAbsolute) }
         if (index >= 0) state.scrollToItem(index)
     }
 
+    Column(modifier.fillMaxWidth()) {
+        if (rowsError != null) Text(rowsError.orEmpty(), Modifier.padding(12.dp), color=MaterialTheme.colorScheme.error)
+        if (rowsBusy && visibleRows.isNotEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Box(Modifier.weight(1f).fillMaxWidth()) {
     LazyColumn(
-        state = state, modifier = modifier.fillMaxWidth(),
+        state = state, modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = 20.dp)
     ) {
         items(visibleRows, key = { it.uniqueKey }, contentType = { it.node.kind }) { row ->
@@ -292,6 +309,9 @@ private fun NavigationNodes(
                 onPage = onPage, onAyah = onAyah,
                 active = matchesCurrent(row.node, targetPage, targetAbsolute)
             )
+        }
+    }
+            if (rowsBusy && visibleRows.isEmpty()) Q7HDrawerLoading("Загрузка содержания…", Modifier.align(Alignment.Center))
         }
     }
 }
@@ -382,21 +402,27 @@ internal fun NavigationContent(
     onClick: (QuranCatalog.Segment,Int) -> Unit,
     onJumpAyah: (Int,Int) -> Unit,
     highlightedAyah: Int? = null,
-    isVisible: Boolean = true
+    isVisible: Boolean = true,
+    onJumpAyahPage: (Int, Int) -> Unit = onJumpAyah,
+    onJumpAyahInTafsir: (Int, Int) -> Unit = onJumpAyah
 ) {
     val context = LocalContext.current
     var navigationError by remember { mutableStateOf<String?>(null) }
-    val pages by produceState<QuranNavigationPageSource?>(null, context.applicationContext) {
+    val pages by produceState<QuranNavigationPageSource?>(
+        raf.console.quran7hours.data.Q7HNavigationCatalogCache.cachedSource(), context.applicationContext
+    ) {
         try {
             value = withContext(Dispatchers.IO) {
                 NavigationSourceCache.obtain(context.applicationContext)
             }
-        } catch (failure: Exception) {
+        } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (failure: Exception) {
             navigationError = failure.localizedMessage ?: "Не удалось открыть индекс навигации"
         }
     }
-    var tree by rememberSaveable { mutableStateOf(false) }
-    var treeRoot by rememberSaveable { mutableStateOf("MANZIL") }
+    val navigationPrefs = remember(context.applicationContext) { UserPreferences(context.applicationContext) }
+    var tree by rememberSaveable { mutableStateOf(navigationPrefs.navigationDrawerTree) }
+    var treeRoot by rememberSaveable { mutableStateOf(navigationPrefs.navigationDrawerTreeRoot.name) }
     var jump by remember { mutableStateOf(false) }
     val kind = if (tree) NavKind.valueOf(treeRoot) else when (segment) {
         QuranCatalog.Segment.SURAH -> NavKind.SURAH
@@ -431,9 +457,9 @@ internal fun NavigationContent(
         }
         Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=8.dp),
             horizontalArrangement=Arrangement.spacedBy(5.dp)) {
-            FilterChip(selected=tree,onClick={tree=true},label={Text("Дерево")})
+            FilterChip(selected=tree,onClick={tree=true; navigationPrefs.navigationDrawerTree=true},label={Text("Дерево")})
             QuranCatalog.Segment.entries.forEach { opt ->
-                FilterChip(selected=!tree && segment==opt,onClick={tree=false;onSegment(opt)},
+                FilterChip(selected=!tree && segment==opt,onClick={tree=false; navigationPrefs.navigationDrawerTree=false; navigationPrefs.navigationDrawerSegment=opt; onSegment(opt)},
                     label={Text(opt.title)})
             }
         }
@@ -441,7 +467,7 @@ internal fun NavigationContent(
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal=8.dp),
                 horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                 listOf(NavKind.MANZIL,NavKind.JUZ,NavKind.HIZB,NavKind.SURAH,NavKind.PAGE).forEach { k ->
-                    FilterChip(selected=treeRoot==k.name,onClick={treeRoot=k.name},
+                    FilterChip(selected=treeRoot==k.name,onClick={treeRoot=k.name; navigationPrefs.navigationDrawerTreeRoot=QuranCatalog.Segment.valueOf(k.name)},
                         label={Text(when(k){
                             NavKind.MANZIL->"От манзилей";NavKind.JUZ->"От джузов"
                             NavKind.HIZB->"От хизбов";NavKind.SURAH->"От сур";else->"Страницы"
@@ -459,13 +485,15 @@ internal fun NavigationContent(
         } else {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment=Alignment.Center) {
                 if (navigationError != null) Text(navigationError!!)
-                else CircularProgressIndicator()
+                else Q7HDrawerLoading("Загрузка содержания…")
             }
         }
     }
     if (jump) PageJumpDialog(currentPage,descriptions,{jump=false},
         {n->jump=false;onClick(QuranCatalog.Segment.PAGE,n)},
-        {s,a->jump=false;onJumpAyah(s,a)}, prefetched = pages)
+        {s,a->jump=false;onJumpAyah(s,a)}, prefetched = pages,
+        onGoAyahPage = { s,a -> jump=false; onJumpAyahPage(s,a) },
+        onGoAyahInTafsir = { s,a -> jump=false; onJumpAyahInTafsir(s,a) })
 }
 
 /** Page index loading is suspend/IO-bound: never invoke it inside remember{}. */
@@ -477,14 +505,19 @@ internal fun PageJumpDialog(
     onDismiss: () -> Unit,
     onGo: (Int) -> Unit,
     onGoAyah: (Int,Int) -> Unit,
-    prefetched: QuranNavigationPageSource? = null
+    prefetched: QuranNavigationPageSource? = null,
+    onGoAyahPage: (Int, Int) -> Unit = onGoAyah,
+    onGoAyahInTafsir: (Int, Int) -> Unit = onGoAyah
 ) {
     val appContext = LocalContext.current.applicationContext
     var retryKey by remember { mutableIntStateOf(0) }
     var loadError by remember { mutableStateOf<String?>(null) }
-    val pages by produceState<QuranNavigationPageSource?>(prefetched, appContext, prefetched, retryKey) {
-        if (prefetched != null) {
-            value = prefetched
+    val initialPages = remember(appContext, prefetched) {
+        prefetched ?: raf.console.quran7hours.data.Q7HNavigationCatalogCache.cachedSource()
+    }
+    val pages by produceState<QuranNavigationPageSource?>(initialPages, appContext, initialPages, retryKey) {
+        if (initialPages != null) {
+            value = initialPages
         } else {
             loadError = null
             try {
@@ -497,30 +530,14 @@ internal fun PageJumpDialog(
             }
         }
     }
-    val readyPages = pages
-    if (readyPages == null) {
-        AlertDialog(
-            onDismissRequest = onDismiss,
-            title = { Text("Перейти") },
-            text = {
-                if (loadError != null) Text(loadError!!)
-                else Row(verticalAlignment = Alignment.CenterVertically) {
-                    CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text("Подготовка навигации…")
-                }
-            },
-            confirmButton = {
-                if (loadError != null) TextButton(onClick = { retryKey++ }) { Text("Повторить") }
-            },
-            dismissButton = { TextButton(onClick = onDismiss) { Text("Отмена") } }
-        )
-        return
-    }
-    PageJumpDialogReady(initialPage, descriptions, onDismiss, onGo, onGoAyah, readyPages)
+    val navigationPrefs = remember(appContext) { UserPreferences(appContext) }
+    val initialMode = remember(appContext) { navigationPrefs.jumpInitialSegment().name.lowercase() }
+    PageJumpDialogReady(initialPage, descriptions, onDismiss, onGo, onGoAyah,
+        pages, initialMode, loadError, onRetry = { retryKey++ },
+        onGoAyahPage = onGoAyahPage, onGoAyahInTafsir = onGoAyahInTafsir)
 }
 
-/** The original UI shape is preserved; five horizontally scrollable segmented modes. */
+/** One stable dialog for both loading and ready states; no temporary modal. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PageJumpDialogReady(
@@ -529,20 +546,26 @@ private fun PageJumpDialogReady(
     onDismiss: () -> Unit,
     onGo: (Int) -> Unit,
     onGoAyah: (Int,Int) -> Unit,
-    pages: QuranNavigationPageSource
+    pages: QuranNavigationPageSource?,
+    initialMode: String,
+    loadError: String?,
+    onRetry: () -> Unit,
+    onGoAyahPage: (Int, Int) -> Unit,
+    onGoAyahInTafsir: (Int, Int) -> Unit
 ) {
     val focusManager=LocalFocusManager.current
     val keyboard=LocalSoftwareKeyboardController.current
     val blankClicks=remember { MutableInteractionSource() }
-    var mode by rememberSaveable { mutableStateOf("page") }
+    var mode by rememberSaveable { mutableStateOf(initialMode) }
+    var ayahInTafsir by rememberSaveable { mutableStateOf(false) }
     var input by rememberSaveable(initialPage){mutableStateOf(initialPage.toString())}
-    var surah by rememberSaveable(initialPage){mutableIntStateOf(pages.v4.segmentForPage(QuranCatalog.Segment.SURAH,initialPage))}
+    var surah by rememberSaveable(initialPage){mutableIntStateOf(QuranCatalog.segmentForPage(QuranCatalog.Segment.SURAH,initialPage))}
     var ayah by rememberSaveable(initialPage) { mutableIntStateOf(1) }
     var explicitlySelected by rememberSaveable(initialPage) { mutableStateOf(false) }
     // Navigation page source uses the actual Azan.ru verses on this physical page.
     // Do not default to first ayah of the surah when a page starts mid-surah.
     LaunchedEffect(initialPage, pages) {
-        val firstAyah = pages.first(initialPage)
+        val firstAyah = pages?.first(initialPage)
         if (!explicitlySelected && firstAyah != null) {
             surah = firstAyah.surah
             ayah = firstAyah.ayah
@@ -550,14 +573,14 @@ private fun PageJumpDialogReady(
     }
     val page=input.toIntOrNull()?.takeIf{it in 1..604}
     val ayahPage by produceState<Int?>(null,surah,ayah,pages){
-        value=pages.pageOf(Ref(surah,ayah))
+        value=pages?.pageOf(Ref(surah,ayah))
     }
     val selectedPage=if(mode=="ayah") ayahPage else page
     val preview by produceState("Загрузка сведений…",selectedPage,pages){
-        value=selectedPage?.let{pages.summary(it)} ?: "Введите допустимое значение"
+        value=if (pages == null) "Загрузка сведений…" else selectedPage?.let{pages.summary(it)} ?: "Введите допустимое значение"
     }
     // A short, max-three-line header makes measuring all 604 summaries unnecessary.
-    val modes=listOf("ayah" to "Аят","page" to "Страница","juz" to "Джуз",
+    val modes=listOf("surah" to "Суры", "ayah" to "Аят","page" to "Страница","juz" to "Джуз",
         "hizb" to "Хизб","manzil" to "Манзиль")
     // An AlertDialog has a generous maximum height on modern phones. Reserve
     // the space BETWEEN the summary and the fields, never between the fields and
@@ -580,16 +603,26 @@ private fun PageJumpDialogReady(
                 // Information stays at the TOP; controls are scrollable in the middle.
                 Surface(color=MaterialTheme.colorScheme.surfaceVariant,
                     shape=androidx.compose.foundation.shape.RoundedCornerShape(12.dp)) {
-                    Text(preview,Modifier.fillMaxWidth().padding(10.dp),
-                        style=MaterialTheme.typography.bodySmall,maxLines=3)
+                    Column(Modifier.fillMaxWidth().padding(10.dp), verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                        Text(if (pages == null) { if (loadError == null) "Подготовка навигации…" else "Индекс недоступен" } else preview,
+                            style=MaterialTheme.typography.bodySmall,maxLines=3)
+                        if (pages == null && loadError == null) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    }
                 }
                 if (!lower) Q7HDialogNavModes(modes,mode) { mode=it }
                 Box(Modifier.fillMaxWidth().weight(1f)) {
-                    if (mode in setOf("juz", "hizb", "manzil")) {
+                    if (pages == null) {
+                        if (loadError != null) Column(Modifier.align(Alignment.Center),
+                            horizontalAlignment=Alignment.CenterHorizontally) {
+                            Text(loadError, style=MaterialTheme.typography.bodySmall)
+                            TextButton(onClick=onRetry) { Text("Повторить") }
+                        }
+                    } else if (mode in setOf("surah", "juz", "hizb", "manzil")) {
                         // These sections are lists, NOT bottom-anchored input forms.
                         // Start immediately below the top segments and use all
                         // remaining space instead of leaving a large empty gap.
                         val kind = when(mode) {
+                            "surah" -> NavKind.SURAH
                             "juz" -> NavKind.JUZ
                             "hizb" -> NavKind.HIZB
                             else -> NavKind.MANZIL
@@ -597,6 +630,7 @@ private fun PageJumpDialogReady(
                         Column(Modifier.fillMaxSize(),
                             verticalArrangement=Arrangement.spacedBy(7.dp)) {
                             Text(when(mode) {
+                                "surah" -> "114 сур · переход к началу суры"
                                 "juz" -> "30 джузов · стрелка раскрывает четыре четверти"
                                 "hizb" -> "60 хизбов · стрелка раскрывает две половины"
                                 else -> "7 манзилей · переход в начало манзиля"
@@ -604,6 +638,7 @@ private fun PageJumpDialogReady(
                             NavigationNodes(kind,mode,initialPage,pages,onGo,onGoAyah,
                                 modifier=Modifier.fillMaxWidth().weight(1f),
                                 selectedNumber=when(kind) {
+                                    NavKind.SURAH->pages.v4.segmentForPage(QuranCatalog.Segment.SURAH,initialPage)
                                     NavKind.JUZ->pages.v4.segmentForPage(QuranCatalog.Segment.JUZ,initialPage)
                                     NavKind.HIZB->pages.v4.segmentForPage(QuranCatalog.Segment.HIZB,initialPage)
                                     else->pages.v4.segmentForPage(QuranCatalog.Segment.MANZIL,initialPage)
@@ -631,6 +666,17 @@ private fun PageJumpDialogReady(
                             verticalArrangement=Arrangement.spacedBy(9.dp)) {
                             when(mode){
                     "ayah" -> {
+                        var destinationExpanded by remember { mutableStateOf(false) }
+                        Box(Modifier.fillMaxWidth()) {
+                            OutlinedButton(onClick = { destinationExpanded = true }, modifier = Modifier.fillMaxWidth()) {
+                                Text(if (ayahInTafsir) "Перейти на аят" else "Перейти на страницу", modifier = Modifier.weight(1f))
+                                Icon(Icons.Default.ArrowDropDown, "Выбрать способ перехода")
+                            }
+                            DropdownMenu(expanded = destinationExpanded, onDismissRequest = { destinationExpanded = false }) {
+                                DropdownMenuItem(text = { Text("Перейти на страницу") }, onClick = { ayahInTafsir = false; destinationExpanded = false })
+                                DropdownMenuItem(text = { Text("Перейти на аят") }, onClick = { ayahInTafsir = true; destinationExpanded = false })
+                            }
+                        }
                         NavigationNumberDropdown("Сура",surah,114,
                             {"$it. ${QuranCatalog.surahNames[it-1]}"}){
                             surah=it; ayah=1; explicitlySelected=true
@@ -684,8 +730,12 @@ private fun PageJumpDialogReady(
         },
         confirmButton={
             if (mode=="page" || mode=="ayah") TextButton(
-                onClick={ if (mode=="page") page?.let(onGo) else onGoAyah(surah,ayah) },
-                enabled=if(mode=="page") page!=null else ayahPage!=null
+                onClick={
+                    if (mode=="page") page?.let(onGo)
+                    else if (ayahInTafsir) onGoAyahInTafsir(surah,ayah)
+                    else onGoAyahPage(surah,ayah)
+                },
+                enabled=pages != null && (if(mode=="page") page!=null else ayahPage!=null)
             ){Text("Перейти")}
         },
         dismissButton={TextButton(onClick=onDismiss){Text("Отмена")}}
@@ -693,12 +743,20 @@ private fun PageJumpDialogReady(
 }
 
 
-/** All five navigation segments fit in one horizontally scrollable bottom strip. */
+/** Six navigation segments, including a dedicated surah list. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Q7HDialogNavModes(modes: List<Pair<String,String>>,selected:String,onSelect:(String)->Unit) {
-    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-        SingleChoiceSegmentedButtonRow(Modifier.width(475.dp)) {
+    val tabScroll = rememberScrollState()
+    val selectedIndex = modes.indexOfFirst { it.first == selected }.coerceAtLeast(0)
+    LaunchedEffect(selectedIndex, tabScroll.maxValue) {
+        val max = tabScroll.maxValue
+        if (max > 0 && max < Int.MAX_VALUE) {
+            tabScroll.scrollTo((max.toFloat() * selectedIndex / (modes.size - 1).coerceAtLeast(1)).roundToInt())
+        }
+    }
+    Row(Modifier.fillMaxWidth().horizontalScroll(tabScroll)) {
+        SingleChoiceSegmentedButtonRow(Modifier.width((95 * modes.size).dp)) {
             modes.forEachIndexed { i, (id,label) ->
                 SegmentedButton(selected=selected==id,onClick={onSelect(id)},
                     shape=SegmentedButtonDefaults.itemShape(i,modes.size),
@@ -781,4 +839,29 @@ private fun NavigationNumberDropdown(
             }
         }
     }
+}
+
+
+/** Default entry tab and optional synchronization with the drawer (tree root included). */
+@Composable
+internal fun Q7HJumpNavigationSettings(prefs: UserPreferences) {
+    var defaultSegment by remember(prefs) { mutableStateOf(prefs.jumpDefaultSegment) }
+    var sync by remember(prefs) { mutableStateOf(prefs.jumpSyncDrawer) }
+    Text("Окно «Перейти»", style=MaterialTheme.typography.titleMedium)
+    Text("Раздел по умолчанию", style=MaterialTheme.typography.bodyMedium)
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+        QuranCatalog.Segment.entries.forEach { segment ->
+            FilterChip(selected=defaultSegment==segment, enabled=!sync,
+                onClick={ defaultSegment=segment; prefs.jumpDefaultSegment=segment },
+                label={ Text(segment.title) })
+        }
+    }
+    Row(Modifier.fillMaxWidth(), verticalAlignment=Alignment.CenterVertically) {
+        Text("Синхронизировать с боковым содержанием", modifier=Modifier.weight(1f),
+            style=MaterialTheme.typography.bodyMedium)
+        Switch(checked=sync, onCheckedChange={ sync=it; prefs.jumpSyncDrawer=it })
+    }
+    Text("В режиме дерева используется его корневой раздел. При выключенной синхронизации используется выбранный выше раздел.",
+        style=MaterialTheme.typography.bodySmall, color=MaterialTheme.colorScheme.onSurfaceVariant)
 }

@@ -82,6 +82,19 @@ internal object QpcPreparedPages {
     suspend fun page(context: Context, store: TafsirStore, number: Int): QpcPreparedPage =
         readPage(context, store, number, warmFonts = true)
 
+    /** Reference uses the same verified glyph data without warming unrelated V2/V4 faces. */
+    suspend fun referenceAyah(context: Context, store: TafsirStore, surah: Int, ayah: Int): OriginalQpcAyah? {
+        val catalog = raf.console.quran7hours.data.Q7HNavigationCatalogCache.v4(context)
+        val page = catalog.pageOf(surah, ayah) ?: return null
+        val ref = surah to ayah
+        for (candidate in listOf(page, page - 1, page + 1).filter { it in 1..604 }) {
+            currentCoroutineContext().ensureActive()
+            val result = readPage(context, store, candidate, warmFonts = false).qpc[ref]
+            if (result != null) return result
+        }
+        return null
+    }
+
     fun cached(number: Int): QpcPreparedPage? = synchronized(ready) { ready[number] }
 
     /** Latest swipe wins. Old neighbor-preload jobs must not queue behind the current page. */

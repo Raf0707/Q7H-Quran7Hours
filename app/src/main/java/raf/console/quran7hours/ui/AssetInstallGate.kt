@@ -5,6 +5,8 @@ import android.Manifest
 import android.os.Build
 import android.content.pm.PackageManager
 import android.content.Context
+import android.content.Intent
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -108,6 +110,7 @@ fun AssetInstallGate(reader: @Composable () -> Unit) {
                 android.util.Log.w("Q7HStorage", "Compaction postponed; originals retained", failure)
             }
             Q7HResourceInstallWorker.markReady(app)
+            Q7HResourceInstallWorker.notifyRecoveredCompletion(app)
             ready = true
             checking = false
             return@LaunchedEffect
@@ -199,6 +202,22 @@ fun AssetInstallGate(reader: @Composable () -> Unit) {
                     OutlinedButton(onClick={legacyPermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)}) {
                         Text("Разрешить резервное копирование")
                     }
+                }
+                if (accepted && Build.VERSION.SDK_INT >= 33 &&
+                    context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+                    PackageManager.PERMISSION_GRANTED) {
+                    Text("Загрузка работает и без разрешения, но Android не покажет её прогресс " +
+                        "и сообщение о завершении в шторке уведомлений.",
+                        style=MaterialTheme.typography.bodySmall,
+                        color=MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign=TextAlign.Center)
+                    OutlinedButton(onClick = {
+                        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, app.packageName)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        app.startActivity(intent)
+                    }) { Text("Разрешить уведомления") }
                 }
                 HorizontalDivider()
                 if (!accepted) {

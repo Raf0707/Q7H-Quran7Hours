@@ -295,6 +295,42 @@ internal fun warmAdjustableQpcFonts(context: Context, ayahs: Collection<Original
         }
 }
 
+/** Strict reference-only V4 faces. Never reuse the normal night cache's V2 fallback. */
+private object Q7HReferenceV4Fonts {
+    private val faces = object : LinkedHashMap<Pair<Int, Boolean>, Typeface>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Pair<Int, Boolean>, Typeface>?): Boolean = size > 24
+    }
+    @Synchronized
+    fun get(context: Context, page: Int, dark: Boolean): Typeface? {
+        val key = page to dark
+        synchronized(faces) { faces[key]?.let { return it } }
+        val app = context.applicationContext
+        val path = "quran/qpc-v4/fonts/v4/p$page.ttf"
+        val font = try {
+            if (dark) {
+                val bytes = raf.console.quran7hours.data.Q7HAssetIO.open(app, path).use { it.readBytes() }
+                val night = Q7HOriginalQpcNightPalette.createDarkFontBytes(bytes) ?: return null
+                Q7HNightQpcFontCache.load(app, page, night)
+            } else raf.console.quran7hours.data.Q7HAssetIO.typeface(app, path)
+        } catch (error: Exception) {
+            Log.e("Q7HTajweedReference", "V4 font unavailable: $path", error)
+            return null
+        }
+        synchronized(faces) { faces[key] = font }
+        return font
+    }
+}
+
+internal suspend fun prepareQ7HReferenceV4Fonts(context: Context, ayah: OriginalQpcAyah, dark: Boolean): Map<Int, Typeface>? =
+    kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+        val result = LinkedHashMap<Int, Typeface>()
+        for (page in ayah.parts.map { it.page }.distinct()) {
+            val font = Q7HReferenceV4Fonts.get(context, page, dark) ?: return@withContext null
+            result[page] = font
+        }
+        result.takeIf { it.isNotEmpty() }
+    }
+
 /**
  * QCF fonts use Arabic Presentation Form codepoints as *page-specific word glyphs*.
  * Some Android text-layout paths pick a Unicode fallback when the Typeface exists
@@ -312,7 +348,8 @@ internal fun Q7HAdjustableOriginalQpcText(
     ayah: OriginalQpcAyah,
     tajweed: Boolean,
     fontSizeSp: Float,
-    modifier: Modifier = Modifier.fillMaxWidth()
+    modifier: Modifier = Modifier.fillMaxWidth(),
+    preparedFonts: Map<Int, Typeface>? = null
 ) {
     val dark = MaterialTheme.colorScheme.surface.luminance() < 0.45f
     val textColor = if (dark) android.graphics.Color.WHITE
@@ -337,12 +374,13 @@ internal fun Q7HAdjustableOriginalQpcText(
         update = { view ->
             view.setTextColor(textColor)
             // Theme is part of the signature: rebuild when switching dark/light.
-            val signature = listOf(ayah, tajweed, fontSizeSp, dark)
+            val signature = listOf(ayah, tajweed, fontSizeSp, dark, preparedFonts)
             if (view.tag != signature) {
                 view.setTextSize(TypedValue.COMPLEX_UNIT_SP, fontSizeSp)
                 val parts = ayah.parts.filter { it.glyphs.isNotBlank() }
                 val fonts = parts.map { part ->
-                    AdjustableQpcFonts.get(view.context, part.page, tajweed, dark)
+                    if (preparedFonts != null) preparedFonts[part.page]
+                    else AdjustableQpcFonts.get(view.context, part.page, tajweed, dark)
                 }
                 if (parts.isEmpty() || fonts.any { it == null }) {
                     // Never print QCF presentation-form codes in a system font.

@@ -83,7 +83,7 @@ class AudioConnection(context: Context, private val channel: AudioChannel) {
         val id = "ayah:$surah:$ayah:${reciter.repository}:${reciter.branch}"
         // The service gets an explicit new playlist on every new request: reset its N counters.
         controller?.run {
-            setMediaItem(MediaItem.Builder().setMediaId(id).setUri(reciter.audioUrl(surah, ayah)).build())
+            setMediaItem(MediaItem.Builder().setMediaId(id).setUri(reciter.audioUrl(surah, ayah)).build(), 0L)
             repeatMode = endMode.toRepeatMode()
             prepare()
             play()
@@ -98,7 +98,7 @@ class AudioConnection(context: Context, private val channel: AudioChannel) {
         val id = "ayah:$fromSurah:$fromAyah:${reciter.repository}:${reciter.branch}"
         controller?.run {
             setMediaItem(MediaItem.Builder().setMediaId(id)
-                .setUri(reciter.audioUrl(fromSurah,fromAyah)).build())
+                .setUri(reciter.audioUrl(fromSurah,fromAyah)).build(), 0L)
             repeatMode = Player.REPEAT_MODE_OFF // Service owns repeat for complete range.
             prepare()
             play()

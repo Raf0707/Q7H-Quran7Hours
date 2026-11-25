@@ -28,6 +28,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.text.input.KeyboardType
@@ -112,7 +113,7 @@ class MainActivity : ComponentActivity() {
 }
 
 enum class SheetSection { AUDIO, TAFSIR, HAFIZ, SETTINGS }
-private enum class DrawerSection { CONTENTS, BOOKMARKS, NOTES }
+private enum class DrawerSection { CONTENTS, BOOKMARKS, NOTES, SUBJECT_INDEX }
 private data class Q7HReaderSelectedAyah(val surah: Int, val ayah: Int, val page: Int)
 
 /**
@@ -420,10 +421,34 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
         bottomRangeSerial++
     }
 
-    var drawerTab by remember { mutableStateOf(DrawerSection.CONTENTS) }
-    var notesSegment by remember { mutableIntStateOf(0) }
-    var bookmarkSegment by remember { mutableIntStateOf(0) }
-    var drawerSegment by remember { mutableStateOf(QuranCatalog.Segment.SURAH) }
+    var drawerTab by remember { mutableStateOf(DrawerSection.entries.firstOrNull {
+        it.name == prefs.navigationDrawerSection
+    } ?: DrawerSection.CONTENTS) }
+    var notesSegment by remember { mutableIntStateOf(prefs.navigationDrawerNotesTab) }
+    var bookmarkSegment by remember { mutableIntStateOf(prefs.navigationDrawerBookmarkTab) }
+    var bookmarkFilter by remember { mutableStateOf(prefs.navigationDrawerBookmarkFilter) }
+    var bookmarkDescending by remember { mutableStateOf(prefs.navigationDrawerBookmarkDescending) }
+    // Keep saveable scroll/view state for visited sections without composing all of them at once.
+    val drawerContentState = rememberSaveableStateHolder()
+    val liveBookmarkTypes by learningDb.bookmarkTypesFlow.collectAsState()
+    var knownBookmarkTypeIds by remember(learningDb) { mutableStateOf(startup.types.map { it.id }.toSet()) }
+    LaunchedEffect(liveBookmarkTypes) {
+        val liveIds = liveBookmarkTypes.map { it.id }.toSet()
+        val removedIds = knownBookmarkTypeIds - liveIds
+        knownBookmarkTypeIds = liveIds
+        removedIds.forEach { Q7HAyahCategoryStore.removeType(context, it) }
+        if (bookmarkTypes != liveBookmarkTypes) {
+            bookmarkTypes = liveBookmarkTypes
+            val byId = liveBookmarkTypes.associateBy { it.id }
+            bookmarks = bookmarks.mapNotNull { mark -> byId[mark.typeId]?.let { mark.copy(type = it) } }
+        }
+        val remainingFilter = bookmarkFilter.intersect(liveIds)
+        if (remainingFilter != bookmarkFilter) {
+            bookmarkFilter = remainingFilter
+            prefs.navigationDrawerBookmarkFilter = remainingFilter
+        }
+    }
+    var drawerSegment by remember { mutableStateOf(prefs.navigationDrawerSegment) }
     val drawerState = rememberDrawerState(DrawerValue.Closed)
     val pager = rememberPagerState(initialPage = prefs.lastPage - 1, pageCount = { QuranCatalog.TOTAL_PAGES })
     val page = pager.currentPage + 1
@@ -891,7 +916,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
             hadrConnection.playHadr(Uri.fromFile(AssetPackManager.audioFile(context)), startMs)
         }
     }
-    fun goToAyah(surah: Int, ayah: Int) {
+    fun goToAyah(surah: Int, ayah: Int, onArrived: () -> Unit = {}) {
         if (!QuranCatalog.isValidAyah(surah, ayah)) {
             notice = "Недопустимый номер суры или аята"
             return
@@ -908,6 +933,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                     locatedPage?.let { pager.scrollToPage(it - 1) }
                     prefs.lastPage = locatedPage!!
                     controlsVisible = false
+                    onArrived()
                 }
             } catch (cancel: kotlinx.coroutines.CancellationException) {
                 throw cancel
@@ -935,7 +961,14 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
             }
         }
     }
+    fun restorePersonalReciterPreference() {
+        val original = reciters.firstOrNull { it.repository == prefs.reciterBeforeAllMode } ?: return
+        selectedReciter = original.repository
+        prefs.selectedReciter = original.repository
+    }
     fun selectAyahMode(mode: AyahEndMode) {
+        if (ayahMode == AyahEndMode.ALL_RECITERS && mode == AyahEndMode.REPEAT_N)
+            restorePersonalReciterPreference()
         ayahMode = mode
         prefs.ayahEndMode = mode.name
         ayahConnection.setAyahEndMode(mode)
@@ -1005,16 +1038,21 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
 
     fun playDiaryVerse(surah: Int, verse: Int) {
         if(!separateHafiz) { playVerse(surah,verse); return }
-        val reciter=reciters.firstOrNull { it.repository==selectedReciter }
+        val reciter=if (hafizMode==AyahEndMode.ALL_RECITERS) {
+            Q7HPersonQueue.enabled(reciters, Q7HPersonQueue.preferences(context.applicationContext)).firstOrNull()
+        } else reciters.firstOrNull { it.repository==selectedReciter }
         val controller=hafizController
         if(reciter==null || controller==null) {
             notice="Плеер Дневника хафиза ещё не готов";return
         }
         val id="ayah:$surah:$verse:${reciter.repository}:${reciter.branch}"
-        if(hafizSnapshot.mediaId==id) {
+        val samePersonVerse=hafizMode==AyahEndMode.ALL_RECITERS &&
+            hafizSnapshot.mediaId.startsWith("ayah:$surah:$verse:")
+        if(hafizSnapshot.mediaId==id || samePersonVerse) {
             if(hafizSnapshot.playing) controller.pause()
             else {
                 if(hafizSnapshot.ended) controller.seekTo(0L)
+                if(controller.playbackState==Player.STATE_IDLE) controller.prepare()
                 controller.play()
             }
         } else hafizConnection.playAyah(reciter,surah,verse,hafizMode)
@@ -1026,6 +1064,23 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
         Q7HAyahJumpBus.open(surah,verse,target)
         sheet=target
         goToAyah(surah,verse)
+        scope.launch { drawerState.close() }
+    }
+    fun openIndexedAyah(surah: Int, verse: Int) {
+        // First resolve and position the page. Only then request the exact Tafsir row.
+        scope.launch { drawerState.close() }
+        goToAyah(surah, verse) {
+            bottomRangeSerial = 0
+            preferredSheet = SheetSection.TAFSIR
+            prefs.lastSheetSection = SheetSection.TAFSIR.name
+            Q7HAyahJumpBus.open(surah, verse, SheetSection.TAFSIR)
+            sheet = SheetSection.TAFSIR
+        }
+    }
+    fun openIndexedPage(surah: Int, verse: Int) {
+        sheet = null
+        Q7HAyahJumpBus.pending?.let { Q7HAyahJumpBus.finish(it) }
+        goToAyah(surah, verse)
         scope.launch { drawerState.close() }
     }
     fun quoteIntoNote(surah:Int,verse:Int,selected:String) {
@@ -1056,16 +1111,44 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
             drawerContent = {
                 ModalDrawerSheet(modifier = Modifier.fillMaxWidth(0.9f)) {
                     Text("Навигация", modifier = Modifier.padding(18.dp), style = MaterialTheme.typography.titleLarge)
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
-                        listOf(DrawerSection.CONTENTS to "Содержание", DrawerSection.BOOKMARKS to "Закладки",
-                            DrawerSection.NOTES to "Заметки")
-                            .forEachIndexed { index, (target, title) ->
-                                SegmentedButton(selected = drawerTab == target, onClick = { drawerTab = target },
-                                    shape = SegmentedButtonDefaults.itemShape(index, 3)) { Text(title, fontSize = 12.sp) }
+                    val drawerSections = remember { listOf(
+                        DrawerSection.CONTENTS to "Содержание", DrawerSection.BOOKMARKS to "Закладки",
+                        DrawerSection.NOTES to "Заметки", DrawerSection.SUBJECT_INDEX to "Указатель"
+                    ) }
+                    BoxWithConstraints(Modifier.fillMaxWidth()) {
+                        val stripWidth = maxOf(maxWidth - 24.dp, 420.dp)
+                        val sectionScroll = rememberScrollState()
+                        // The selected segment must also be visible on narrow drawers.
+                        LaunchedEffect(drawerTab, drawerState.targetValue, sectionScroll.maxValue) {
+                            if (drawerState.targetValue == DrawerValue.Open && sectionScroll.maxValue != Int.MAX_VALUE) {
+                                sectionScroll.scrollTo(if (drawerTab == DrawerSection.NOTES || drawerTab == DrawerSection.SUBJECT_INDEX)
+                                    sectionScroll.maxValue else 0)
                             }
+                        }
+                        Row(Modifier.fillMaxWidth().horizontalScroll(sectionScroll).padding(horizontal = 12.dp)) {
+                            SingleChoiceSegmentedButtonRow(Modifier.width(stripWidth)) {
+                                drawerSections.forEachIndexed { index, (target, title) ->
+                                    SegmentedButton(selected = drawerTab == target, onClick = {
+                                        drawerTab = target
+                                        prefs.navigationDrawerSection = target.name
+                                    },
+                                        shape = SegmentedButtonDefaults.itemShape(index, drawerSections.size)) {
+                                        Text(title, fontSize = 12.sp, textAlign = TextAlign.Center, maxLines = 2)
+                                    }
+                                }
+                            }
+                        }
                     }
                     Spacer(Modifier.height(10.dp))
                     HorizontalDivider()
+                    val drawerViewKey = when (drawerTab) {
+                        DrawerSection.BOOKMARKS -> "BOOKMARKS:$bookmarkSegment"
+                        DrawerSection.NOTES -> "NOTES:$notesSegment"
+                        else -> drawerTab.name
+                    }
+                    // The index is disposed when the drawer closes, but its saveable view is retained.
+                    if (drawerTab != DrawerSection.SUBJECT_INDEX || drawerState.currentValue == DrawerValue.Open) {
+                    drawerContentState.SaveableStateProvider(drawerViewKey) {
                     when (drawerTab) {
                         DrawerSection.CONTENTS -> NavigationContent(
                             segment = drawerSegment, onSegment = { drawerSegment = it }, currentPage = page,
@@ -1081,22 +1164,30 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                             onJumpAyah = { surah, ayah ->
                                 goToAyah(surah, ayah)
                                 scope.launch { drawerState.close() }
-                            }
+                            },
+                            onJumpAyahPage = ::openIndexedPage,
+                            onJumpAyahInTafsir = { s, a -> openIndexedAyah(s, a) }
                         )
                         DrawerSection.BOOKMARKS -> Column(Modifier.fillMaxSize()) {
+                            Q7HBookmarkFilter(bookmarkTypes, bookmarkFilter, {
+                                bookmarkFilter = it; prefs.navigationDrawerBookmarkFilter = it
+                            }, bookmarkDescending, {
+                                bookmarkDescending = it; prefs.navigationDrawerBookmarkDescending = it
+                            })
                             SingleChoiceSegmentedButtonRow(
                                 Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)
                             ) {
                                 listOf("Страницы", "Аяты").forEachIndexed { index, title ->
                                     SegmentedButton(
                                         selected = bookmarkSegment == index,
-                                        onClick = { bookmarkSegment = index },
+                                        onClick = { bookmarkSegment = index; prefs.navigationDrawerBookmarkTab = index },
                                         shape = SegmentedButtonDefaults.itemShape(index, 2)
                                     ) { Text(title) }
                                 }
                             }
                             if (bookmarkSegment == 0) LearningBookmarksDetailedDrawer(
                                 bookmarks = bookmarks,
+                                selectedTypes = bookmarkFilter, descending = bookmarkDescending,
                                 onOpen = { goToPage(it); scope.launch { drawerState.close() } },
                                 onRemove = { id ->
                                     val bookmarkPage = bookmarks.firstOrNull { it.id == id }?.page
@@ -1117,6 +1208,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 }
                             ) else Q7HAyahBookmarksDrawer(
                                 database = learningDb,
+                                selectedTypes = bookmarkFilter, descending = bookmarkDescending,
                                 onOpen = { s, a -> openAyahBookmark(s,a) },
                                 onNote = { s, a ->
                                     noteEditor = learningNotes.firstOrNull {
@@ -1126,11 +1218,13 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 }
                             )
                         }
+                        DrawerSection.SUBJECT_INDEX -> Q7HSubjectIndexDrawer(onOpenPage = ::openIndexedPage,
+                            onOpenAyah = { s, a -> openIndexedAyah(s, a) })
                         DrawerSection.NOTES -> Column(Modifier.fillMaxSize()) {
                             TabRow(selectedTabIndex=notesSegment) {
-                                Tab(selected=notesSegment==0,onClick={notesSegment=0},
+                                Tab(selected=notesSegment==0,onClick={notesSegment=0; prefs.navigationDrawerNotesTab=0},
                                     text={Text("Текстовые")})
-                                Tab(selected=notesSegment==1,onClick={notesSegment=1},
+                                Tab(selected=notesSegment==1,onClick={notesSegment=1; prefs.navigationDrawerNotesTab=1},
                                     text={Text("Графические")})
                             }
                             if (notesSegment==0) LearningNotesDrawer(
@@ -1160,6 +1254,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                             })
                         }
                     }
+                    } // SaveableStateProvider
+                    } // visible drawer section
                 }
             }
         ) {
@@ -2034,9 +2130,9 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 Icon(Icons.Default.KeyboardArrowUp,"Открыть Тафсир")
                             }
                             "contents" -> IconButton(onClick = {
-                                drawerTab=DrawerSection.CONTENTS
+                                // Opening navigation must not replace the last user-selected section.
                                 scope.launch { drawerState.open() }
-                            }) { Icon(Icons.Default.FormatListBulleted,"Содержание") }
+                            }) { Icon(Icons.Default.FormatListBulleted,"Навигация") }
                             "theme" -> IconButton(onClick = {
                                 changeAppearance(nextMode=if(dark) "light" else "dark")
                             }) { Icon(if(dark) Icons.Default.LightMode else Icons.Default.DarkMode,"Сменить тему") }
@@ -2049,14 +2145,13 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                             "bookmark" -> {
                     Box {
                         IconButton(onClick = { bookmarkMenu = true }) {
-                            val saved = bookmarks.firstOrNull { it.page == page }
-                            if (saved != null) LearningBookmarkIcon(
-                                icon = saved.type.icon, tint = Color(saved.type.color.toInt()),
-                                modifier = Modifier.size(24.dp))
-                            else Icon(Icons.Default.BookmarkBorder, "Закладка")
+                            val assigned = remember(bookmarks,page) { bookmarks.filter { it.page == page }.map { it.type } }
+                            val primary = Q7HBookmarkPrimary.primary(context, Q7HBookmarkPrimary.page(page), assigned)
+                            Q7HBookmarkStack(assigned, primary)
                         }
                         LearningBookmarkMenu(
                             expanded = bookmarkMenu, page = page,
+                            primaryKey = Q7HBookmarkPrimary.page(page),
                             types = bookmarkTypes,
                             bookmarks = bookmarks,
                             onDismiss = { bookmarkMenu = false },
@@ -2400,6 +2495,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                             }
                         },
                         endMode=diaryMode,onEndMode={ next ->
+                            if (diaryMode == AyahEndMode.ALL_RECITERS && next == AyahEndMode.REPEAT_N)
+                                restorePersonalReciterPreference()
                             if(separateHafiz) {
                                 hafizMode=next; prefs.hafizEndMode=next.name
                             } else {
@@ -2490,6 +2587,14 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                 onGoAyah = { surah, ayah ->
                     showToolbarPageJump = false
                     goToAyah(surah, ayah)
+                },
+                onGoAyahPage = { s, a ->
+                    showToolbarPageJump = false
+                    openIndexedPage(s, a)
+                },
+                onGoAyahInTafsir = { s, a ->
+                    showToolbarPageJump = false
+                    openIndexedAyah(s, a)
                 }
             )
         }

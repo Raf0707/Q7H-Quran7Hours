@@ -19,6 +19,7 @@ import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import raf.console.quran7hours.data.LearningBookmark
+import raf.console.quran7hours.data.q7hPageBookmarkGroups
 import raf.console.quran7hours.data.QuranNavigationPageSource
 
 /**
@@ -34,21 +35,48 @@ internal fun LearningBookmarksDetailedDrawer(
     bookmarks: List<LearningBookmark>,
     onOpen: (Int) -> Unit,
     onRemove: (Long) -> Unit,
-    onNote: (LearningBookmark) -> Unit
+    onNote: (LearningBookmark) -> Unit,
+    selectedTypes: Set<Long> = emptySet(),
+    descending: Boolean = false
 ) {
     val context = LocalContext.current.applicationContext
-    val pageSource by produceState<QuranNavigationPageSource?>(null, context) {
-        value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context)
+    var sourceError by remember(context) { mutableStateOf<String?>(null) }
+    var sourceRetry by remember(context) { mutableIntStateOf(0) }
+    val pageSource by produceState<QuranNavigationPageSource?>(
+        raf.console.quran7hours.data.Q7HNavigationCatalogCache.cachedSource(), context, sourceRetry
+    ) {
+        sourceError = null
+        try { value = raf.console.quran7hours.data.Q7HNavigationCatalogCache.source(context) }
+        catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+        catch (failure: Exception) { sourceError = failure.localizedMessage ?: "Не удалось загрузить каталог" }
+    }
+    var preparedGroups by remember(bookmarks, selectedTypes, descending) {
+        mutableStateOf<List<List<LearningBookmark>>?>(null)
+    }
+    LaunchedEffect(bookmarks, selectedTypes, descending) {
+        preparedGroups = withContext(Dispatchers.Default) {
+            q7hPageBookmarkGroups(bookmarks, selectedTypes, descending)
+        }
     }
     Column(modifier = Modifier.fillMaxSize()) {
+        val groups = preparedGroups
+        if (sourceError != null) {
+            Text(sourceError.orEmpty(), Modifier.padding(16.dp), color=MaterialTheme.colorScheme.error)
+            TextButton(onClick={sourceRetry++}) { Text("Повторить") }
+            return@Column
+        }
+        if (groups == null || (groups.isNotEmpty() && pageSource == null)) {
+            Q7HDrawerLoading("Загрузка закладок…", Modifier.weight(1f))
+            return@Column
+        }
         Text(
-            text = "Мои закладки (${bookmarks.size})",
+            text = "Страницы с закладками (${groups.size})",
             style = MaterialTheme.typography.titleMedium,
             modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 8.dp)
         )
-        if (bookmarks.isEmpty()) {
+        if (groups.isEmpty()) {
             Text(
-                text = "Нажмите значок закладки на странице Корана, чтобы сохранить её.",
+                text = if (selectedTypes.isEmpty()) "Нажмите значок закладки на странице Корана, чтобы сохранить её." else "Нет страниц с выбранными закладками.",
                 modifier = Modifier.padding(16.dp),
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -58,15 +86,23 @@ internal fun LearningBookmarksDetailedDrawer(
             contentPadding = PaddingValues(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            items(bookmarks, key = { it.id }) { mark ->
+            items(groups, key = { it.first().page }) { marks ->
+                val page = marks.first().page
+                val types = remember(marks) { marks.map { it.type } }
+                val primaryKey = Q7HBookmarkPrimary.page(page)
+                val primary = Q7HBookmarkPrimary.primary(context, primaryKey, types)
+                val mark = marks.firstOrNull { it.typeId == primary?.id } ?: marks.first()
                 val details by produceState(
                     initialValue = "Загрузка данных о сурах и аятах…",
-                    key1 = mark.page,
+                    key1 = page,
                     key2 = pageSource
                 ) {
-                    value = pageSource?.let { source ->
-                        withContext(Dispatchers.IO) { source.summary(mark.page) }
-                    } ?: "Подготовка каталога…"
+                    try {
+                        value = pageSource?.let { source ->
+                            withContext(Dispatchers.IO) { source.summary(page) }
+                        } ?: "Подготовка каталога…"
+                    } catch (cancel: kotlinx.coroutines.CancellationException) { throw cancel }
+                    catch (_: Exception) { value = "Не удалось загрузить сведения о странице" }
                 }
                 Card(modifier = Modifier.fillMaxWidth()) {
                     Row(
@@ -78,11 +114,7 @@ internal fun LearningBookmarksDetailedDrawer(
                             verticalArrangement = Arrangement.spacedBy(5.dp)
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                LearningBookmarkIcon(
-                                    icon = mark.type.icon,
-                                    tint = Color(mark.type.color.toInt()),
-                                    modifier = Modifier.size(25.dp)
-                                )
+                                Q7HBookmarkPrimaryPicker(types, primaryKey)
                                 Spacer(Modifier.width(10.dp))
                                 Column {
                                     Text(
@@ -100,6 +132,9 @@ internal fun LearningBookmarksDetailedDrawer(
                             // QuranNavigationPageSource.summary() includes the names and
                             // ayah ranges of ALL surahs that occur on this page, the juz
                             // quarter, hizb half, manzil and possible sajdah-tilawah.
+                            if (details == "Загрузка данных о сурах и аятах…" || details == "Подготовка каталога…") {
+                                LinearProgressIndicator(Modifier.fillMaxWidth())
+                            }
                             Text(
                                 text = details,
                                 style = MaterialTheme.typography.bodySmall,
@@ -132,7 +167,7 @@ internal fun LearningBookmarksDetailedDrawer(
                                 Icon(Icons.Default.NoteAdd, contentDescription = "Заметка для страницы ${mark.page}")
                             }
                             IconButton(onClick = { onRemove(mark.id) }) {
-                                Icon(Icons.Default.DeleteOutline, contentDescription = "Удалить закладку страницы ${mark.page}")
+                                Icon(Icons.Default.DeleteOutline, contentDescription = "Удалить основную закладку: ${mark.type.name}")
                             }
                         }
                     }

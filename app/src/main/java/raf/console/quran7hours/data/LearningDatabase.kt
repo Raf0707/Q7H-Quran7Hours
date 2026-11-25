@@ -67,6 +67,8 @@ class LearningDatabase(private val appContext: Context) {
     // MainActivity prepares this on IO; verse cards consume it without SQL queries.
     @Volatile private var cachedTypes: List<BookmarkType> = emptyList()
     fun typesSnapshot(): List<BookmarkType> = cachedTypes
+    private val _bookmarkTypes = kotlinx.coroutines.flow.MutableStateFlow<List<BookmarkType>>(emptyList())
+    val bookmarkTypesFlow: kotlinx.coroutines.flow.StateFlow<List<BookmarkType>> get() = _bookmarkTypes
     private fun uuid() = java.util.UUID.randomUUID().toString()
     private fun <T> io(block: suspend () -> T): T = kotlinx.coroutines.runBlocking(kotlinx.coroutines.Dispatchers.IO) { block() }
     private fun <T> ioWrite(block: suspend () -> T): T = io(block).also {
@@ -211,6 +213,19 @@ class LearningDatabase(private val appContext: Context) {
                 }
             }
         }
+        // Add a functional preset to old and new databases, exactly once.
+        io {
+            db.withTransaction {
+                if (dao.meta("q7h_dua_bookmark_v1") != "complete") {
+                    if (dao.types().none { it.icon == "dua_hands" || it.name == "Дуа из Корана" }) {
+                        dao.insertType(BookmarkTypeEntity(name = "Дуа из Корана",
+                            purpose = "Коранические мольбы", color = 0xFF388B83L,
+                            icon = "dua_hands", uuid = uuid()))
+                    }
+                    dao.putMeta(LearningMetaEntity("q7h_dua_bookmark_v1", "complete"))
+                }
+            }
+        }
     }
 
     /** The original pre-learning color bookmarks are imported only once, without duplication. */
@@ -235,7 +250,7 @@ class LearningDatabase(private val appContext: Context) {
     }
 
     private fun BookmarkTypeEntity.domain() = BookmarkType(id, name, purpose, color, icon, isCustom != 0)
-    fun types(): List<BookmarkType> = io { dao.types().map { it.domain() } }.also { cachedTypes = it }
+    fun types(): List<BookmarkType> = io { q7hOrderedBookmarkTypes(dao.types().map { it.domain() }) }.also { cachedTypes = it; _bookmarkTypes.value = it }
     fun saveType(id: Long?, name: String, purpose: String, color: Long, icon: String = "bookmark"): Long = ioWrite {
         require(name.isNotBlank())
         if (id == null) dao.insertType(BookmarkTypeEntity(name = name.trim(), purpose = purpose.trim(),

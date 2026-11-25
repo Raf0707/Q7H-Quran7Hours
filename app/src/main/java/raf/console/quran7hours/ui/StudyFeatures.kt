@@ -74,6 +74,7 @@ import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.window.PopupProperties
 import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntRect
@@ -115,7 +116,8 @@ internal fun LearningBookmarkMenu(
     onRemove: () -> Unit,
     titleOverride: String? = null,
     selectedTypeIds: Set<Long>? = null,
-    showDeleteOverride: Boolean? = null
+    showDeleteOverride: Boolean? = null,
+    primaryKey: String? = null
 ) {
     if (!expanded) return
 
@@ -138,14 +140,17 @@ internal fun LearningBookmarkMenu(
     val popupWidth = minOf(configuration.screenWidthDp.dp * 0.90f, 400.dp)
     val popupHeight = minOf(configuration.screenHeightDp.dp * 0.76f, 560.dp)
     val orderedTypes = remember(types) {
-        types.sortedWith(compareBy<BookmarkType> {
-            if (it.icon == "bookmark") 0 else 1
-        }.thenBy { it.id })
+        q7hOrderedBookmarkTypes(types)
     }
     val selectedPageTypes = remember(bookmarks, page) {
         bookmarks.asSequence().filter { it.page == page }.map { it.typeId }.toSet()
     }
 
+    val primaryContext = LocalContext.current
+    val assigned = remember(orderedTypes, selectedTypeIds, selectedPageTypes) {
+        orderedTypes.filter { it.id in (selectedTypeIds ?: selectedPageTypes) }
+    }
+    val primary = primaryKey?.let { Q7HBookmarkPrimary.primary(primaryContext, it, assigned) }
     Popup(
         popupPositionProvider = centerOfWindow,
         onDismissRequest = onDismiss,
@@ -177,7 +182,7 @@ internal fun LearningBookmarkMenu(
                     if (showDeleteOverride ?: ((selectedTypeIds ?: selectedPageTypes).isNotEmpty())) {
                         item(key = "delete") {
                             DropdownMenuItem(
-                                text = { Text("Удалить закладку") },
+                                text = { Text(if (assigned.size > 1) "Удалить все закладки" else "Удалить закладку") },
                                 leadingIcon = { Icon(Icons.Default.DeleteOutline, contentDescription = null) },
                                 onClick = onRemove
                             )
@@ -230,6 +235,14 @@ internal fun LearningBookmarkMenu(
                                         contentDescription = "Выбрана",
                                         modifier = Modifier.size(18.dp)
                                     )
+                                }
+                            }
+                            if (selected && primaryKey != null) {
+                                IconButton(onClick = { Q7HBookmarkPrimary.choose(primaryContext, primaryKey, type.id) },
+                                    modifier = Modifier.size(40.dp)) {
+                                    Icon(if (primary?.id == type.id) Icons.Default.Star else Icons.Default.StarBorder,
+                                        if (primary?.id == type.id) "Основная закладка" else "Сделать основной",
+                                        modifier = Modifier.size(20.dp))
                                 }
                             }
                             // Separate hit target: tapping the pencil edits, never toggles.
@@ -453,18 +466,26 @@ internal fun LearningNotesDrawer(
     onCreate: () -> Unit, onEdit: (LearningNote) -> Unit,
     onOpen: (LearningNote) -> Unit, onDelete: (Long) -> Unit
 ) {
+    var prepared by remember(notes) { mutableStateOf<List<Pair<LearningNote, String>>?>(null) }
+    LaunchedEffect(notes) {
+        prepared = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+            notes.map { note -> note to (targetLabel(note) + if (note.bookmarkId != null) " · Связана с закладкой" else "") }
+        }
+    }
     Column(Modifier.fillMaxSize()) {
         Button(onClick = onCreate, modifier = Modifier.fillMaxWidth().padding(12.dp)) {
             Icon(Icons.Default.Add, null); Spacer(Modifier.width(8.dp)); Text("Новая заметка")
         }
-        if (notes.isEmpty()) Text("Заметок пока нет. Можно писать без закладки или привязать к аяту, странице, суре и другим разделам.",
+        val rows = prepared
+        if (rows == null) Q7HDrawerLoading("Загрузка текстовых заметок…", Modifier.weight(1f))
+        else if (rows.isEmpty()) Text("Заметок пока нет. Можно писать без закладки или привязать к аяту, странице, суре и другим разделам.",
             modifier = Modifier.padding(16.dp))
         else LazyColumn(contentPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 16.dp)) {
-            items(notes, key = { it.id }) { note ->
+            items(rows, key = { it.first.id }) { (note, label) ->
                 ElevatedCard(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Column(Modifier.padding(12.dp)) {
                         Text(note.title.ifBlank { "Без заголовка" }, style = MaterialTheme.typography.titleMedium)
-                        Text(targetLabel(note) + if (note.bookmarkId != null) " · Связана с закладкой" else "",
+                        Text(label,
                             color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.labelSmall)
                         Text(note.body, maxLines = 3, style = MaterialTheme.typography.bodyMedium)
                         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {

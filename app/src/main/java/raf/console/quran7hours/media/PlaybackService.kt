@@ -1,6 +1,7 @@
 package raf.console.quran7hours.media
 
 import android.net.Uri
+import android.content.SharedPreferences
 import android.util.Log
 import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
@@ -47,7 +48,12 @@ class PlaybackService : MediaSessionService() {
         var internalSeek: Boolean = false,
         var rangePasses: Int = 0,
         var rangeReciter: Int = 0,
-        var lastSeekGeneration: Int = 0
+        var lastSeekGeneration: Int = 0,
+        // Only a mode change on an already running single ayah arms this handoff.
+        var personEntryMediaId: String? = null,
+        var repeatNEntryMediaId: String? = null,
+        var repeatNEntryReciter: Reciter? = null,
+        var observedMode: AyahEndMode = AyahEndMode.STOP
     )
     private val tafsirEngineState = AyahEngineState()
     private val hafizEngineState = AyahEngineState()
@@ -268,7 +274,43 @@ class PlaybackService : MediaSessionService() {
             it.name == hadrPrefs.getString(if(activeAyahChannel == AudioChannel.HAFIZ) "hafizEndMode" else "ayahEndMode", "STOP")
         } ?: AyahEndMode.STOP
 
-    private fun orderedReciters(): List<Reciter> = runCatching {
+    private fun observeAyahModeChange(channel: AudioChannel): Unit = withAyahChannel(channel) {
+        val mode = currentAyahMode()
+        if (mode == ayahState.observedMode) return@withAyahChannel
+        val previousMode = ayahState.observedMode
+        ayahState.observedMode = mode
+        val runningSingleAyah =
+            !hadrPrefs.getBoolean(rangeKey("q7h_range_ayah_enabled"), false) &&
+            (ayah.playbackState == Player.STATE_READY || ayah.playbackState == Player.STATE_BUFFERING) &&
+            (ayah.playWhenReady || ayah.currentPosition > 0L)
+        val entry = if (runningSingleAyah) ayah.currentMediaItem?.mediaId?.takeIf { it.startsWith("ayah:") } else null
+        ayahState.personEntryMediaId = entry.takeIf { mode == AyahEndMode.ALL_RECITERS }
+        ayahState.repeatNEntryMediaId = entry.takeIf { mode == AyahEndMode.REPEAT_N }
+        // Snapshot the personal reciter before the UI clears the PERSON preference.
+        ayahState.repeatNEntryReciter = if (ayahState.repeatNEntryMediaId != null &&
+            previousMode == AyahEndMode.ALL_RECITERS) {
+            val preferred = hadrPrefs.getString("ayah_reciter_before_person", "")
+            catalogReciters().firstOrNull { it.repository == preferred }
+        } else null
+        if (ayahState.repeatNEntryMediaId != null) resetAyahCycle()
+        if (ayahState.personEntryMediaId != null || ayahState.repeatNEntryMediaId != null) {
+            // Do not let the already queued NEXT item begin while the controller's
+            // repeat-mode command is still travelling to the session.
+            ayah.repeatMode = Player.REPEAT_MODE_OFF
+            clearFollowingAyahs()
+        }
+    }
+
+    // PlaybackService and UI share the same process and preference file. Android
+    // dispatches preference callbacks on Main, the ExoPlayer application looper.
+    private val ayahModeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        when (key) {
+            "ayahEndMode" -> observeAyahModeChange(AudioChannel.AYAH)
+            "hafizEndMode" -> observeAyahModeChange(AudioChannel.HAFIZ)
+        }
+    }
+
+    private fun catalogReciters(): List<Reciter> = runCatching {
         val raw = hadrPrefs.getString("ayah_reciter_order", "[]") ?: "[]"
         val array = JSONArray(raw)
         buildList {
@@ -282,7 +324,9 @@ class PlaybackService : MediaSessionService() {
                 }
             }
         }.distinctBy { it.repository }
-    }.getOrDefault(emptyList()).let { all -> Q7HPersonQueue.enabled(all, hadrPrefs) }
+    }.getOrDefault(emptyList())
+
+    private fun orderedReciters(): List<Reciter> = Q7HPersonQueue.enabled(catalogReciters(), hadrPrefs)
 
     /** Consume a verse-ended event when the range player is active. */
     private fun onAyahRangeFinished(error: Boolean): Boolean {
@@ -365,13 +409,48 @@ class PlaybackService : MediaSessionService() {
             ayahState.playedForCurrentReciter = 0
             ayahState.recitersCompleted = 0
         }
+        // The already running recording is not a counted N repetition. Begin a
+        // fresh N series only after it reaches STATE_ENDED. Errors are not retried.
+        if (mode == AyahEndMode.REPEAT_N &&
+            ayahState.repeatNEntryMediaId == ayah.currentMediaItem?.mediaId) {
+            ayahState.repeatNEntryMediaId = null
+            val preferred = ayahState.repeatNEntryReciter
+            ayahState.repeatNEntryReciter = null
+            if (!q7hRepeatNShouldReplay(0, 1, handoff = true, failed = error)) { resetAyahCycle(); return }
+            ayahState.playedForCurrentReciter = 0
+            if (preferred != null && (preferred.repository != parts[3] || preferred.branch != parts[4])) {
+                playRangeVerse(surah, verse, preferred.repository, preferred.branch)
+                return
+            }
+            ayahState.internalSeek = true
+            ayah.seekTo(0L)
+            ayah.play()
+            return
+        }
+        // A mid-verse switch must not restart or truncate the current recording.
+        val enteringPerson = mode == AyahEndMode.ALL_RECITERS &&
+            ayahState.personEntryMediaId == ayah.currentMediaItem?.mediaId
+        if (enteringPerson) {
+            ayahState.personEntryMediaId = null
+            val order = orderedReciters()
+            val start = q7hPersonEntryStartIndex(order.map { it.repository }, parts[3], error)
+            ayahState.playedForCurrentReciter = 0
+            ayahState.recitersCompleted = start
+            val next = order.getOrNull(start)
+            if (next == null) resetAyahCycle()
+            else playRangeVerse(surah, verse, next.repository, next.branch)
+            return
+        }
         val n = when (mode) {
             AyahEndMode.ALL_RECITERS -> hadrPrefs.getInt("ayah_all_reciters_repeat_count", 1)
             else -> hadrPrefs.getInt("ayah_repeat_n", 3)
         }.coerceIn(1, 1000)
 
         // A network 404 is skipped rather than retried a thousand times.
-        if (!error && ayahState.playedForCurrentReciter + 1 < n) {
+        val replay = if (mode == AyahEndMode.REPEAT_N)
+            q7hRepeatNShouldReplay(ayahState.playedForCurrentReciter, n, handoff = false, failed = error)
+        else !error && ayahState.playedForCurrentReciter + 1 < n
+        if (replay) {
             ayahState.playedForCurrentReciter++
             ayahState.internalSeek = true
             ayah.seekTo(0L)
@@ -403,15 +482,26 @@ class PlaybackService : MediaSessionService() {
         ayah.play()
     }
 
+    private fun pauseOtherAudioForAyah(channel: AudioChannel) {
+        // Stop competing streams before the first audible frame, rather than
+        // switching them only once the newly prepared stream is already playing.
+        if (hadr.playWhenReady) hadr.pause()
+        val other = if (channel == AudioChannel.HAFIZ) tafsirAyah else hafizAyah
+        if (other.playWhenReady) other.pause()
+    }
+
     private fun ayahListener(channel: AudioChannel): Player.Listener = object : Player.Listener {
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (playWhenReady) pauseOtherAudioForAyah(channel)
+        }
         override fun onIsPlayingChanged(isPlaying: Boolean) = withAyahChannel(channel) {
-            if (isPlaying) {
-                hadr.pause()
-                if (channel == AudioChannel.HAFIZ) tafsirAyah.pause() else hafizAyah.pause()
-            }
+            if (isPlaying) pauseOtherAudioForAyah(channel)
         }
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) = withAyahChannel(channel) {
             if (!ayahState.internalTransition) {
+                ayahState.personEntryMediaId = null
+                ayahState.repeatNEntryMediaId = null
+                ayahState.repeatNEntryReciter = null
                 resetAyahCycle()
                 ayahState.rangePasses=0
                 ayahState.rangeReciter=0
@@ -511,6 +601,9 @@ class PlaybackService : MediaSessionService() {
         })
         tafsirAyah.addListener(ayahListener(AudioChannel.AYAH))
         hafizAyah.addListener(ayahListener(AudioChannel.HAFIZ))
+        withAyahChannel(AudioChannel.AYAH) { ayahState.observedMode = currentAyahMode() }
+        withAyahChannel(AudioChannel.HAFIZ) { ayahState.observedMode = currentAyahMode() }
+        hadrPrefs.registerOnSharedPreferenceChangeListener(ayahModeListener)
         restoreHadrOnLaunch()
         hadrSession = MediaSession.Builder(this, hadr).setId("q7h_hadr").build()
         ayahSession = MediaSession.Builder(this, tafsirAyah).setId("q7h_ayah").build()
@@ -579,6 +672,7 @@ class PlaybackService : MediaSessionService() {
         super.onTrimMemory(level)
     }
     override fun onDestroy() {
+        hadrPrefs.unregisterOnSharedPreferenceChangeListener(ayahModeListener)
         persistenceScope.cancel()
         saveHadrPosition(force = true)
         hadrSession.release()

@@ -46,6 +46,58 @@ class UserPreferences(context: Context) {
     var lastSheetSection: String
         get() = p.getString("panel_section", "AUDIO") ?: "AUDIO"
         set(value) = p.edit().putString("panel_section", value).apply()
+    private fun navigationSegment(key: String, fallback: QuranCatalog.Segment): QuranCatalog.Segment =
+        QuranCatalog.Segment.entries.firstOrNull { it.name == p.getString(key, fallback.name) } ?: fallback
+    var jumpDefaultSegment: QuranCatalog.Segment
+        get() = navigationSegment("jump_default_segment", QuranCatalog.Segment.PAGE)
+        set(value) = p.edit().putString("jump_default_segment", value.name).apply()
+    var jumpSyncDrawer: Boolean
+        get() = p.getBoolean("jump_sync_drawer", false)
+        set(value) = p.edit().putBoolean("jump_sync_drawer", value).apply()
+    // Remember the user's navigation view independently of the reading position.
+    var navigationDrawerSection: String
+        get() = p.getString("navigation_drawer_view_section", "CONTENTS") ?: "CONTENTS"
+        set(value) = saveDrawerViewString("section", value)
+    var navigationDrawerBookmarkTab: Int
+        get() = p.getInt("navigation_drawer_view_bookmark_tab", 0).coerceIn(0, 1)
+        set(value) = p.edit().putInt("navigation_drawer_view_bookmark_tab", value.coerceIn(0, 1)).apply()
+    var navigationDrawerNotesTab: Int
+        get() = p.getInt("navigation_drawer_view_notes_tab", 0).coerceIn(0, 1)
+        set(value) = p.edit().putInt("navigation_drawer_view_notes_tab", value.coerceIn(0, 1)).apply()
+    var navigationDrawerBookmarkFilter: Set<Long>
+        get() = p.getStringSet("navigation_drawer_view_bookmark_filter", emptySet()).orEmpty()
+            .mapNotNull { it.toLongOrNull() }.toSet()
+        set(value) = p.edit().putStringSet("navigation_drawer_view_bookmark_filter", value.map { it.toString() }.toSet()).apply()
+    var navigationDrawerBookmarkDescending: Boolean
+        get() = p.getBoolean("navigation_drawer_view_bookmark_descending", false)
+        set(value) = p.edit().putBoolean("navigation_drawer_view_bookmark_descending", value).apply()
+    var navigationDrawerSubjectGroup: String
+        get() = p.getString("navigation_drawer_view_subject_group", "").orEmpty()
+        set(value) = saveDrawerViewString("subject_group", value)
+    var navigationDrawerSubjectTopic: String?
+        get() = p.getString("navigation_drawer_view_subject_topic", "")?.takeIf { it.isNotEmpty() }
+        set(value) = saveDrawerViewString("subject_topic", value.orEmpty())
+    var navigationDrawerSubjectSearch: String
+        get() = p.getString("navigation_drawer_view_subject_search", "").orEmpty().take(150)
+        set(value) = saveDrawerViewString("subject_search", value.take(150))
+    private fun saveDrawerViewString(key: String, value: String) {
+        val name = "navigation_drawer_view_$key"
+        if (p.getString(name, "") != value) p.edit().putString(name, value).apply()
+    }
+    var navigationDrawerSegment: QuranCatalog.Segment
+        get() = navigationSegment("navigation_drawer_segment", QuranCatalog.Segment.SURAH)
+        set(value) = p.edit().putString("navigation_drawer_segment", value.name).apply()
+    var navigationDrawerTree: Boolean
+        get() = p.getBoolean("navigation_drawer_tree", false)
+        set(value) = p.edit().putBoolean("navigation_drawer_tree", value).apply()
+    var navigationDrawerTreeRoot: QuranCatalog.Segment
+        get() = navigationSegment("navigation_drawer_tree_root", QuranCatalog.Segment.MANZIL)
+        set(value) = p.edit().putString("navigation_drawer_tree_root", value.name).apply()
+    fun jumpInitialSegment(): QuranCatalog.Segment = when {
+        !jumpSyncDrawer -> jumpDefaultSegment
+        navigationDrawerTree -> navigationDrawerTreeRoot
+        else -> navigationDrawerSegment
+    }
     var lastAudioSegment: String
         get() = p.getString("panel_audio_segment", "SURAH") ?: "SURAH"
         set(value) = p.edit().putString("panel_audio_segment", value).apply()

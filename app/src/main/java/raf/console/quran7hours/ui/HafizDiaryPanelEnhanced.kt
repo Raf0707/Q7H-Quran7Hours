@@ -18,6 +18,7 @@ import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
@@ -70,6 +71,10 @@ internal fun HafizDiaryPanelEnhanced(
     onNext: () -> Unit
 ) {
     val context = LocalContext.current
+    var miniPlayerVisible by rememberSaveable { mutableStateOf(true) }
+    fun playVerseAndShow(surah: Int, ayah: Int) {
+        miniPlayerVisible=true; onPlayVerse(surah, ayah)
+    }
     val ready by produceState<QpcPreparedPage?>(null, page, tafsir) {
         value = QpcPreparedPages.page(context.applicationContext, tafsir, page)
     }
@@ -89,8 +94,9 @@ internal fun HafizDiaryPanelEnhanced(
     Column(
         Modifier.fillMaxSize().clickable(interactionSource = tapSource, indication = null) {
             focus.clearFocus(); keyboard?.hide()
-        }.padding(horizontal = 12.dp)
+        }
     ) {
+        Column(Modifier.fillMaxWidth().weight(1f).padding(horizontal = 12.dp)) {
         var showRangeDialog by remember { mutableStateOf(false) }
         LaunchedEffect(rangeRequest) {
             if (rangeRequest > 0) { showRangeDialog=true; onRangeRequestConsumed() }
@@ -99,7 +105,7 @@ internal fun HafizDiaryPanelEnhanced(
             val first=ready?.verses?.firstOrNull()
             Q7HAyahRangeDialog(first?.surah ?: 1,first?.ayah ?: 1,
                 onDismiss={showRangeDialog=false},onStart={s,a,es,ea,mode->
-                    showRangeDialog=false;onPlayRange(s,a,es,ea,mode)
+                    showRangeDialog=false;miniPlayerVisible=true;onPlayRange(s,a,es,ea,mode)
                 })
         }
         if (!bottomNavEnabled) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.End) {
@@ -181,7 +187,7 @@ internal fun HafizDiaryPanelEnhanced(
                                         reciters=reciters,reciterError=reciterError,
                                         selectedReciter=selectedReciter,onReciter=onReciter,
                                         prefs=prefs,endMode=endMode,onEndMode=onEndMode,
-                                        onPlay={onPlayVerse(verse.surah,verse.ayah)},
+                                        onPlay={playVerseAndShow(verse.surah,verse.ayah)},
                                         playOnly = true
                                     )
                                 }
@@ -262,17 +268,23 @@ internal fun HafizDiaryPanelEnhanced(
                 }
             }
         }
-        if (display.showAudio) {
+        } // padded reading area; player uses the full available width
+        if (display.showAudio && miniPlayerVisible) {
             val target = q7hAyahMiniTarget(ready?.verses.orEmpty(), playback)
             if (target != null) {
                 Q7HAyahMiniPlayer(target, playback, controller, prefs,
                     reciters, reciterError, selectedReciter, onReciter,
-                    endMode, onEndMode, onPlayVerse)
+                    endMode, onEndMode, ::playVerseAndShow, onClose = {
+                        miniPlayerVisible=false
+                        q7hClosePanelAyahPlayer(context, SheetSection.HAFIZ, controller, prefs)
+                    })
             }
         }
-        if (display.showAudio) Q7HRangeBelowPlayer(SheetSection.HAFIZ,playback,controller)
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        if (!bottomNavEnabled) Q7HPanelFooter(page,SheetSection.HAFIZ,onPrevious,onNext,onNavigate,
-            onPanelClose,onPanelSection)
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
+            if (display.showAudio && miniPlayerVisible) Q7HRangeBelowPlayer(SheetSection.HAFIZ,playback,controller)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            if (!bottomNavEnabled) Q7HPanelFooter(page,SheetSection.HAFIZ,onPrevious,onNext,onNavigate,
+                onPanelClose,onPanelSection)
+        }
     }
 }

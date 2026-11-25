@@ -20,6 +20,9 @@ internal object Q7HNavigationCatalogCache {
         }
     }
 
+    /** Volatile snapshot only; no parsing, lock or disk access on UI. */
+    fun cachedSource(): QuranNavigationPageSource? = pageSource
+
     suspend fun source(context: Context): QuranNavigationPageSource = withContext(Dispatchers.IO) {
         pageSource ?: synchronized(lock) {
             pageSource ?: QuranNavigationPageSource(context.applicationContext,
