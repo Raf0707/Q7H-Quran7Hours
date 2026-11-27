@@ -41,7 +41,7 @@ internal object Q7HSmartAyahMarker {
 
     private const val TAG = "Q7HSmartMarker"
     private const val PROFILE_VERSION = 7
-    private data class Word(val ref: Ref, val glyph: String, val readable: String)
+    private data class Word(val ref: Ref, val glyph: String, val readable: String, val position: Int)
     private data class Line(val slot: Int, val words: List<Word>)
     private data class Layout(val lines: List<Line>, val slotCount: Int)
     private data class Band(val cy: Float, val top: Float, val bottom: Float,
@@ -97,7 +97,7 @@ internal object Q7HSmartAyahMarker {
                     7 -> if (index <= 4) 6 else 7
                     else -> ayah
                 } else ayah
-                words += Word(Ref(surah, mapped), obj.optString("qpcV2"), obj.optString("word"))
+                words += Word(Ref(surah, mapped), obj.optString("qpcV2"), obj.optString("word"), index)
             }
             if (words.isNotEmpty()) result += Line(slot, words)
         }
@@ -485,6 +485,81 @@ internal object Q7HSmartAyahMarker {
         if (model.profile.cuts.size != model.layout.lines.size)
             return Calibration(false, "Число строк не совпадает")
         return Calibration(true)
+    }
+
+    /** Check the shared al-Fatihah 6/7 boundary on the physical bitmap. */
+    internal fun verifiedCoverCut(bitmap: Bitmap, bounds: Q7HAyahGeometryMapper.Rect,
+        guess: Float): Float? {
+        val pixels=Pixels(bitmap); val w=bitmap.width; val h=bitmap.height
+        val top=(bounds.top*h).roundToInt().coerceIn(0,h-1)
+        val bottom=(bounds.bottom*h).roundToInt().coerceIn(top,h-1)
+        val x=(guess*w).roundToInt(); val radius=max(2,(w*.004f).roundToInt())
+        val left=max((bounds.left*w).roundToInt()+1,x-radius).coerceIn(0,w-1)
+        val right=min((bounds.right*w).roundToInt()-1,x+radius).coerceIn(0,w-1)
+        return (left..right).filter { px -> (top..bottom).none { pixels.hasInk(px,it) } }
+            .minByOrNull { abs(it-x) }?.let { it.toFloat()/w }
+    }
+
+    /** Confirm both horizontal edges against the unannotated bitmap. A model
+     * candidate is NOT enough for an opaque word cover. Full-column checks
+     * retain small dots and harakat; ambiguous cuts are rejected. */
+    internal fun wordCoverStroke(bitmap: Bitmap, bounds: Q7HAyahGeometryMapper.Rect,
+        allowed: Q7HAyahGeometryMapper.Rect, x: Float, y: Float, tag: String): InkStroke? {
+        if (!x.isFinite() || !y.isFinite() || x !in bounds.left..bounds.right ||
+            y !in bounds.top..bounds.bottom) return null
+        val pixels = Pixels(bitmap)
+        val w = bitmap.width; val h = bitmap.height
+        val top = (allowed.top*h).roundToInt().coerceIn(0,h-1)
+        val bottom = (allowed.bottom*h).roundToInt().coerceIn(top,h-1)
+        val minX = (allowed.left*w).roundToInt().coerceIn(0,w-1)
+        val maxX = (allowed.right*w).roundToInt().coerceIn(minX,w-1)
+        val guessL = (bounds.left*w).roundToInt().coerceIn(minX,maxX)
+        val guessR = (bounds.right*w).roundToInt().coerceIn(minX,maxX)
+        if (guessR-guessL < 3 || bottom-top < 3) return null
+        val radius = max(2, (w*.004f).roundToInt())
+        fun emptyColumn(px: Int): Boolean = (top..bottom).none { pixels.hasInk(px,it) }
+        fun edge(guess: Int): Int? = (max(minX,guess-radius)..min(maxX,guess+radius))
+            .filter { emptyColumn(it) }.minByOrNull { abs(it-guess) }
+        val left = edge(guessL) ?: return null
+        val right = edge(guessR) ?: return null
+        if (right-left < 3 || x*w !in left.toFloat()..right.toFloat()) return null
+        var inkTop=h; var inkBottom=-1
+        for (py in top..bottom) for (px in left..right) if (pixels.hasInk(px,py)) {
+            inkTop=min(inkTop,py); inkBottom=max(inkBottom,py)
+        }
+        if (inkBottom-inkTop < 2) return null
+        val pad=max(1,(h*.001f).roundToInt())
+        val t=max(top,inkTop-pad); val b=min(bottom+1,inkBottom+pad+1)
+        return InkStroke(Q7HSmartCover.TOOL,0L,(b-t).toFloat()/w,
+            listOf(InkPoint(left.toFloat()/w,(t+b)*.5f/h),
+                InkPoint(right.toFloat()/w,(t+b)*.5f/h)),tag)
+    }
+
+    /** Independent bitmap/QPC fallback for a word when Q7M1 is unavailable or
+     * provisional. Never use a guessed cut without the pixel check above. */
+    internal fun selectWordCover(context: Context, bitmap: Bitmap, page: Int,
+        x: Float, y: Float, expected: Ref? = null, expectedPosition: Int? = null): InkStroke? {
+        val data=prepared(context,bitmap,page) ?: return null
+        val i=data.profile.bands.indices.minByOrNull { abs(data.profile.bands[it].cy-y) } ?: return null
+        val band=data.profile.bands[i]; val cuts=data.profile.cuts[i]
+        if (y !in band.top..band.bottom) return null
+        val j=(0 until cuts.lastIndex).singleOrNull { x>cuts[it+1] && x<cuts[it] } ?: return null
+        val word=data.layout.lines[i].words[j]
+        if (word.ref.ayah<1 || (expected!=null && word.ref!=expected) ||
+            (expectedPosition!=null && word.position!=expectedPosition)) return null
+        val ayah=select(context,bitmap,page,x,y,0L,word.ref) ?: return null
+        val segment=ayah.strokes.singleOrNull { mark ->
+            val a=mark.points.first(); val b=mark.points.last()
+            val half=mark.width*bitmap.width/bitmap.height/2f
+            x in a.x..b.x && y in (a.y-half)..(a.y+half)
+        } ?: return null
+        val a=segment.points.first(); val b=segment.points.last()
+        val half=segment.width*bitmap.width/bitmap.height/2f
+        val allowed=Q7HAyahGeometryMapper.Rect(a.x,(a.y-half).coerceAtLeast(0f),b.x,(a.y+half).coerceAtMost(1f))
+        val bounds=Q7HAyahGeometryMapper.Rect(max(allowed.left,cuts[j+1]),allowed.top,
+            min(allowed.right,cuts[j]),allowed.bottom)
+        return wordCoverStroke(bitmap,bounds,allowed,x,y,
+            Q7HSmartCover.wordTag(word.ref.surah,word.ref.ayah,page,word.position))
     }
 
     fun select(context: Context, bitmap: Bitmap, page: Int, x: Float, y: Float,

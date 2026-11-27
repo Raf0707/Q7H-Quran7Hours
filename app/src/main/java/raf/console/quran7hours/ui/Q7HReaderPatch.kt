@@ -72,14 +72,14 @@ internal object Q7HReaderOptions {
 }
 
 /** Scroll request stays alive while a new page/QPC font is loading. */
-data class Q7HAyahJump(val surah: Int, val ayah: Int, val section: SheetSection, val revision: Int)
+data class Q7HAyahJump(val surah: Int, val ayah: Int, val section: SheetSection, val revision: Int, val play: Boolean = false)
 internal object Q7HAyahJumpBus {
     var pending by mutableStateOf<Q7HAyahJump?>(null)
         private set
     private var serial = 0
-    fun open(surah: Int, ayah: Int, section: SheetSection) {
+    fun open(surah: Int, ayah: Int, section: SheetSection, play: Boolean = false) {
         serial++
-        pending = Q7HAyahJump(surah, ayah, section, serial)
+        pending = Q7HAyahJump(surah, ayah, section, serial,play)
     }
     fun finish(request: Q7HAyahJump) {
         if (pending == request) pending = null
@@ -172,7 +172,7 @@ internal object Q7HAyahCategoryStore {
 @Composable
 internal fun Q7HAyahCategoryPopup(
     surah: Int, ayah: Int, expanded: Boolean, onDismiss: () -> Unit,
-    database: LearningDatabase, onTypesChanged: () -> Unit = {}
+    database: LearningDatabase, addOnly:Boolean=false, onTypesChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val types by database.bookmarkTypesFlow.collectAsState()
@@ -186,7 +186,7 @@ internal fun Q7HAyahCategoryPopup(
         primaryKey=Q7HBookmarkPrimary.ayah(surah,ayah),
         titleOverride="Закладки · аят $surah:$ayah",
         onDismiss=onDismiss,
-        onToggle={ type -> Q7HAyahCategoryStore.assign(context,surah,ayah,type.id);onDismiss() },
+        onToggle={ type -> if(!addOnly || type.id !in selected) Q7HAyahCategoryStore.assign(context,surah,ayah,type.id);onDismiss() },
         onEdit={ editing=it;onDismiss() },
         onCreate={ creating=true;onDismiss() },
         onRemove={ Q7HAyahCategoryStore.remove(context,surah,ayah);onDismiss() }

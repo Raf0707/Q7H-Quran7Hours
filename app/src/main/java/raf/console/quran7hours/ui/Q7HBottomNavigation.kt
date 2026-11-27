@@ -138,6 +138,7 @@ internal object Q7HBottomNavSettings {
 @Composable
 internal fun Q7HBottomSheetDock(
     section: SheetSection,
+    options: List<SheetSection>,
     onSection: (SheetSection) -> Unit,
     onClose: () -> Unit,
     page: Int,
@@ -150,10 +151,9 @@ internal fun Q7HBottomSheetDock(
     readerDark: Boolean
 ) {
     val haptic = LocalHapticFeedback.current
-    val options = SheetSection.entries
     var expanded by remember { mutableStateOf(false) }
     var gesture by remember { mutableStateOf(false) }
-    var selected by remember(section) { mutableIntStateOf(options.indexOf(section).coerceAtLeast(0)) }
+    var selected by remember(section,options) { mutableIntStateOf(options.indexOf(section).coerceAtLeast(0)) }
     var travel by remember { mutableFloatStateOf(0f) }
     val style = MaterialTheme.colorScheme
     val dockBackground = if (readerDark) Color(0xFF191919) else Color(0xFFFDFDFD)
@@ -207,7 +207,7 @@ internal fun Q7HBottomSheetDock(
                     Text("Отрезок",fontSize=12.sp)
                 }
             }
-            SheetSection.SETTINGS -> Unit
+            SheetSection.TAJWEED, SheetSection.SETTINGS -> Unit
         }
         Box(Modifier.fillMaxWidth().height(54.dp)) {
             if (gesture) {
@@ -217,14 +217,15 @@ internal fun Q7HBottomSheetDock(
                     shape=RoundedCornerShape(18.dp),
                     tonalElevation=7.dp,shadowElevation=6.dp
                 ) {
-                    Row(Modifier.padding(horizontal=4.dp,vertical=3.dp)) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal=4.dp,vertical=3.dp)) {
                         options.forEachIndexed { i, target ->
                             val title = q7hSectionName(target)
                             Text(title,
-                                modifier=Modifier.clip(RoundedCornerShape(10.dp))
+                                modifier=Modifier.weight(1f).clip(RoundedCornerShape(10.dp))
                                     .background(if(selected==i)style.primaryContainer else Color.Transparent)
-                                    .padding(horizontal=9.dp,vertical=9.dp),
-                                fontSize=11.sp,fontWeight=if(selected==i)FontWeight.Bold else FontWeight.Normal)
+                                    .padding(horizontal=2.dp,vertical=9.dp),
+                                maxLines=1,overflow=TextOverflow.Ellipsis,
+                                fontSize=10.sp,fontWeight=if(selected==i)FontWeight.Bold else FontWeight.Normal)
                         }
                     }
                 }
@@ -239,7 +240,7 @@ internal fun Q7HBottomSheetDock(
                 ) {
                     Box(contentAlignment=Alignment.Center,
                         modifier=Modifier
-                            .pointerInput(section) {
+                            .pointerInput(section,options) {
                                 detectDragGesturesAfterLongPress(
                                     onDragStart={
                                         gesture=true
@@ -250,7 +251,7 @@ internal fun Q7HBottomSheetDock(
                                     },
                                     onDragCancel={ gesture=false },
                                     onDragEnd={
-                                        if(gesture) onSection(options[selected])
+                                        if(gesture) options.getOrNull(selected)?.let(onSection)
                                         gesture=false
                                     }
                                 ) { change,drag ->
@@ -303,12 +304,14 @@ private fun q7hSectionName(section: SheetSection) = when(section) {
     SheetSection.AUDIO -> "Аудио"
     SheetSection.TAFSIR -> "Тафсир"
     SheetSection.HAFIZ -> "Хафиз"
+    SheetSection.TAJWEED -> "Таджвид"
     SheetSection.SETTINGS -> "Настройки"
 }
 private fun q7hSectionIcon(section:SheetSection) = when(section) {
     SheetSection.AUDIO -> Icons.Default.Headphones
     SheetSection.TAFSIR -> Icons.Default.MenuBook
     SheetSection.HAFIZ -> Icons.Default.School
+    SheetSection.TAJWEED -> Icons.Default.MenuBook
     SheetSection.SETTINGS -> Icons.Default.Settings
 }
 
@@ -562,7 +565,7 @@ internal fun Q7HBottomNavigationSettings() {
     )
     if (!state.enabled) {
         Text("Обычная нижняя панель Мусхафа",style=MaterialTheme.typography.titleMedium)
-        Text("Кнопка ↑ открывает Тафсир. Панель расположена снизу; при необходимости " +
+        Text("Кнопка ↑ открывает раздел согласно настройке открытия панели. Панель расположена снизу; при необходимости " +
             "её можно поднять выше ползунком.",
             style=MaterialTheme.typography.bodySmall)
         val offset=(state.offsetY[Q7HBottomNavSettings.LEGACY_TOP] ?: 0f)

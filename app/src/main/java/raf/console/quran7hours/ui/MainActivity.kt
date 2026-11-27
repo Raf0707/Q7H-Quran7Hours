@@ -44,6 +44,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
@@ -72,6 +73,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.sync.withLock
 import raf.console.quran7hours.data.*
 import raf.console.quran7hours.media.*
 import raf.console.quran7hours.media.PrefacePart
@@ -112,7 +114,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-enum class SheetSection { AUDIO, TAFSIR, HAFIZ, SETTINGS }
 private enum class DrawerSection { CONTENTS, BOOKMARKS, NOTES, SUBJECT_INDEX }
 private data class Q7HReaderSelectedAyah(val surah: Int, val ayah: Int, val page: Int)
 
@@ -272,13 +273,15 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
 
     // The displayed sheet is nullable; the selected section is independent and persistent.
     var sheet by remember { mutableStateOf<SheetSection?>(null) }
+    var readerSettingsStart by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(sheet) {
+        if(sheet!=SheetSection.SETTINGS) readerSettingsStart=null
+        if(sheet!=SheetSection.TAFSIR) Q7HAyahJumpBus.pending?.takeIf { it.play }?.let(Q7HAyahJumpBus::finish)
+    }
     val sheetVisibility=remember(context.applicationContext){
         SharedQ7HSheetVisibility.get(context.applicationContext)
     }
-    val visibleSections=listOf(
-        SheetSection.AUDIO to "Аудио",SheetSection.TAFSIR to "Тафсир",
-        SheetSection.HAFIZ to "Дневник хафиза",SheetSection.SETTINGS to "Настройки"
-    ).filter { sheetVisibility.value.includes(it.first) }
+    val visibleSections=sheetVisibility.order.filter { sheetVisibility.value.includes(it) || it==sheet }.map { it to it.title() }
     var preferredSheet by remember {
         mutableStateOf(SheetSection.entries.firstOrNull { it.name == prefs.lastSheetSection }
             ?: SheetSection.AUDIO)
@@ -343,6 +346,13 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
     var inkEditing by remember { mutableStateOf(false) }
     // Contextual ayah actions are available directly on the Mushaf page.
     var readerAyah by remember { mutableStateOf<Q7HReaderSelectedAyah?>(null) }
+    var readerActionMenu by remember { mutableStateOf<Q7HReaderActionMenu?>(null) }
+    var readerBookmarkRef by remember { mutableStateOf<Pair<Int,Int>?>(null) }
+    var readerBookmarkOpen by remember { mutableStateOf(false) }
+    var pendingTafsirAudio by remember { mutableStateOf<Pair<Int,Int>?>(null) }
+    fun requestReaderBookmark(surah:Int,ayah:Int) {
+        readerAyah=null;readerBookmarkRef=surah to ayah;readerBookmarkOpen=true
+    }
     var readerPaletteY by remember { mutableFloatStateOf(prefs.readerQuickPaletteY) }
     var readerPaletteMeasured by remember { mutableStateOf(IntSize.Zero) }
     var readerPaletteTop by remember { mutableIntStateOf(0) }
@@ -353,9 +363,10 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
     var readerEraser by remember { mutableStateOf(false) }
     var showInk by remember { mutableStateOf(prefs.inkVisible) }
     var inkTool by remember { mutableStateOf(prefs.inkDefaultTool) }
+    var readerRequestedInkTool by remember { mutableStateOf<String?>(null) }
     // Settings are changed in another sheet while MainActivity remains composed.
     LaunchedEffect(inkEditing) {
-        if (inkEditing) inkTool = prefs.inkDefaultTool
+        if (inkEditing) { inkTool = readerRequestedInkTool ?: prefs.inkDefaultTool; readerRequestedInkTool=null }
     }
     var inkColor by remember { mutableLongStateOf(prefs.inkSelectedColor) }
     var inkSize by remember { mutableFloatStateOf(prefs.inkStrokeSize) }
@@ -453,6 +464,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
     val pager = rememberPagerState(initialPage = prefs.lastPage - 1, pageCount = { QuranCatalog.TOTAL_PAGES })
     val page = pager.currentPage + 1
     LaunchedEffect(page) {
+        readerActionMenu=null; readerBookmarkOpen=false; readerBookmarkRef=null
         readerAyah = null
         readerEraser = false
         pendingReaderAudio = null
@@ -478,8 +490,11 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
     val diaryMode = if(separateHafiz) hafizMode else ayahMode
     LaunchedEffect(page) { QpcPreparedPages.start(context.applicationContext,tafsir,page) }
     LaunchedEffect(sheetVisibility.value) {
-        if(sheet!=null && !sheetVisibility.value.includes(sheet!!)) sheet=SheetSection.SETTINGS
-        if(!sheetVisibility.value.includes(preferredSheet)) preferredSheet=SheetSection.SETTINGS
+        if(sheet!=null && !sheetVisibility.value.includes(sheet!!)) {
+            sheet=SheetSection.SETTINGS
+            preferredSheet=SheetSection.SETTINGS
+            prefs.lastSheetSection=SheetSection.SETTINGS.name
+        }
     }
     // The exact same stroke list is shared by the active page and its pager leaf.
     // This prevents the previous page from losing its covers midway through a swipe.
@@ -530,6 +545,13 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
     val inkRedoHistory = remember(page) { mutableStateListOf<List<InkStroke>>() }
     var inkCheckpoint by remember(page) { mutableStateOf(inkStrokes.toList()) }
     val inkSessionSnapshots=remember { mutableStateMapOf<Int,List<InkStroke>>() }
+    // Associate cross-page mask changes with the actual undo snapshot object,
+    // rather than the contents (different operations may have identical ink).
+    data class CoverHistory(val before: Map<Int,List<InkStroke>>,val after: Map<Int,List<InkStroke>>)
+    val coverUndo=remember(page) { java.util.IdentityHashMap<List<InkStroke>,CoverHistory>() }
+    val coverRedo=remember(page) { java.util.IdentityHashMap<List<InkStroke>,CoverHistory>() }
+    val coverMutex=remember { kotlinx.coroutines.sync.Mutex() }
+    val coverEpoch=remember { java.util.concurrent.atomic.AtomicLong(0L) }
     var smartUndoBefore by remember { mutableStateOf<Map<Int,List<InkStroke>>?>(null) }
     var smartUndoAfter by remember { mutableStateOf<Map<Int,List<InkStroke>>?>(null) }
     var smartRedoAfter by remember { mutableStateOf<Map<Int,List<InkStroke>>?>(null) }
@@ -588,7 +610,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                     learningDb.queueInkSave(changedPage,original)
                 }
                 inkCheckpoint=inkStrokes.toList()
-                inkUndoHistory.clear();inkRedoHistory.clear()
+                inkUndoHistory.clear();inkRedoHistory.clear();coverUndo.clear();coverRedo.clear()
                 inkDraft=null;inkEditing=false;inkExitPrompt=false
                 inkSessionSnapshots.clear()
                 smartUndoBefore=null;smartUndoAfter=null;smartRedoAfter=null;smartRedoBefore=null
@@ -632,6 +654,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
     val systemDark = isSystemInDarkTheme()
     val dark = when (themeMode) { "dark" -> true; "light" -> false; else -> systemDark }
     val variant = mushaf.variant(dark, tajweed)
+    val coverEnvironment=remember(page,variant,inkEditing,inkTool) { Any() }
+    val liveCoverEnvironment=rememberUpdatedState(coverEnvironment)
     // Highlight the currently audible verse with the exact same Q7H smart-marker
     // geometry and settings used for double-tap selection. No permanent ink.
     val audibleVerse = remember(ayahSnapshot.mediaId, ayahSnapshot.playing, ayahSnapshot.ended) {
@@ -1036,6 +1060,22 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
         }
     }
 
+    fun ensureTafsirVersePlaying(surah:Int,verse:Int) {
+        readerAudioAyah=null;pendingReaderAudio=null
+        if (reciters.isEmpty() || ayahController==null) {
+            pendingTafsirAudio=surah to verse
+        } else {
+            pendingTafsirAudio=null
+            if (!(ayahSnapshot.mediaId.startsWith("ayah:$surah:$verse:") &&
+                    (ayahSnapshot.playing || ayahController?.playWhenReady==true))) playVerse(surah,verse)
+        }
+    }
+    LaunchedEffect(sheet,reciters,ayahController,pendingTafsirAudio) {
+        val wanted=pendingTafsirAudio
+        if(sheet!=SheetSection.TAFSIR) pendingTafsirAudio=null
+        else if(wanted!=null && reciters.isNotEmpty() && ayahController!=null) ensureTafsirVersePlaying(wanted.first,wanted.second)
+    }
+
     fun playDiaryVerse(surah: Int, verse: Int) {
         if(!separateHafiz) { playVerse(surah,verse); return }
         val reciter=if (hafizMode==AyahEndMode.ALL_RECITERS) {
@@ -1279,7 +1319,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                     ) { index ->
                         val leafPage = index + 1
                         val leafStrokes = remember(leafPage) { strokesForPage(leafPage) }
-                        val hiddenInkStrokes = remember(leafPage) { mutableStateListOf<InkStroke>() }
+                        val readerGesturesReady = leafPage==page && !inkEditing &&
+                            (page-2..page+2).filter { it in 1..604 }.all { loadedInk[it]==true }
                         val bitmap by produceState<android.graphics.Bitmap?>(null, index, variant, mushafDecodeWidth, mushafDecodeHeight) {
                             // An asset pack may finish extracting AFTER this page first appears.
                             // Do not permanently render "missing page" after one failed lookup.
@@ -1334,10 +1375,9 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 .background(canvasColor)
                                 // Tap: toggle controls; long press: lock/unlock the controls.
                                 // Horizontal drags are left to the pager (real RTL).
-                                .pointerInput(showInk, inkEditing) {
-                                    // Without visible annotations there is no ink layer
-                                    // receiving taps, so keep the one-tap toolbar gesture.
-                                    if(!showInk) detectTapGestures(onTap={
+                                .pointerInput(readerGesturesReady, inkEditing, leafPage==page) {
+                                    // Until the current ink/model window is ready, keep single-tap navigation.
+                                    if(!readerGesturesReady && !inkEditing && leafPage==page) detectTapGestures(onTap={
                                         controlsLocked=false
                                         controlsVisible=!controlsVisible
                                     })
@@ -1352,11 +1392,565 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                     modifier = Modifier.fillMaxSize(),
                                     contentScale = ContentScale.Fit
                                 )
-                                if (showInk || audibleHighlight.isNotEmpty()) {
+                                if (showInk || readerGesturesReady || audibleHighlight.isNotEmpty()) {
                                     val inkBackdrop = remember(bitmap) { Color(mushaf.backdropColor(bitmap!!)) }
+                                    val coverTap: (InkPoint, Boolean) -> Unit = { imagePoint, wholeAyah ->
+                                        if (leafPage==page && (!inkEditing || inkTool=="cover")) {
+                                            val originalImage=bitmap
+                                            val originalPage=leafPage
+                                            val originalVariant=variant
+                                            val originalEnvironment=coverEnvironment
+                                            val coverRequestEpoch=coverEpoch.get()
+                                            if (originalImage!=null) scope.launch {
+                                                coverMutex.withLock {
+                                                    fun stillCurrent()=coverEpoch.get()==coverRequestEpoch && liveCoverEnvironment.value===originalEnvironment &&
+                                                        (!inkEditing || inkTool=="cover") && liveSmartPage.value==originalPage && liveSmartVariant.value==originalVariant
+                                                    if (!stillCurrent()) return@withLock
+                                                    val masks=withContext(Dispatchers.Default) {
+                                                        runCatching {
+                                                            if (wholeAyah) Q7HSmartAyahV10.selectAyahCover(context.applicationContext,
+                                                                mushaf,originalVariant,originalImage,originalPage,imagePoint.x,imagePoint.y)
+                                                            else null
+                                                        }.getOrNull()
+                                                    }
+                                                    val word=if (!wholeAyah) withContext(Dispatchers.Default) {
+                                                        runCatching { Q7HSmartAyahV10.selectWordCover(context.applicationContext,
+                                                            mushaf,originalVariant,originalImage,originalPage,imagePoint.x,imagePoint.y) }.getOrNull()
+                                                    } else null
+                                                    if (!stillCurrent()) return@withLock
+                                                    if ((wholeAyah && masks==null) || (!wholeAyah && word==null)) {
+                                                        notice=if(wholeAyah) "Не удалось надёжно определить границы аята" else
+                                                            if(inkEditing) "Не удалось надёжно определить границы слова. Можно скрыть весь аят двойным касанием."
+                                                        else "Не удалось надёжно определить границы слова. Попробуйте действие «Скрыть / открыть аят»."
+                                                        return@withLock
+                                                    }
+                                                    val after=linkedMapOf<Int,List<InkStroke>>()
+                                                    if (wholeAyah && masks!=null) {
+                                                        val ref=masks.ref
+                                                        val byPage=linkedMapOf(originalPage to masks.strokes)
+                                                        // Quran verses can span a page break. Resolve ALL available
+                                                        // continuations before making any change; never save an unloaded list.
+                                                        for (neighbor in listOf(originalPage-1,originalPage+1)) {
+                                                            if (neighbor !in 1..604 || ref.surah==1) continue
+                                                            val included=withContext(Dispatchers.IO) {
+                                                                Q7HSmartAyahV10.includes(context.applicationContext,neighbor,ref)
+                                                            }
+                                                            if (!included) continue
+                                                            val image=withContext(Dispatchers.IO) {
+                                                                mushaf.load(neighbor,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
+                                                            }
+                                                            val continuation=if(image!=null) withContext(Dispatchers.Default) {
+                                                                runCatching { Q7HSmartAyahV10.selectAyahCover(context.applicationContext,
+                                                                    mushaf,originalVariant,image,neighbor,0f,0f,ref) }.getOrNull()
+                                                            } else null
+                                                            if (!stillCurrent()) return@withLock
+                                                            if (continuation==null) {
+                                                                notice="Не удалось определить продолжение аята на странице $neighbor"
+                                                                return@withLock
+                                                            }
+                                                            if (loadedInk[neighbor]!=true) {
+                                                                val saved=withContext(Dispatchers.IO) { learningDb.loadInk(neighbor) }
+                                                                if (!stillCurrent()) return@withLock
+                                                                if (loadedInk[neighbor]!=true) {
+                                                                    val list=strokesForPage(neighbor)
+                                                                    if (list.isEmpty()) list.addAll(saved)
+                                                                    loadedInk[neighbor]=true
+                                                                }
+                                                            }
+                                                            byPage[neighbor]=continuation.strokes
+                                                        }
+                                                        if (!stillCurrent()) return@withLock
+                                                        val reveal=byPage.all { (target,_) -> strokesForPage(target).any {
+                                                            it.tool==Q7HSmartCover.TOOL && it.text==Q7HSmartCover.ayahTag(ref.surah,ref.ayah,target)
+                                                        } }
+                                                        byPage.forEach { (target,marks) ->
+                                                            after[target]=Q7HSmartCover.toggleAyah(strokesForPage(target).toList(),marks,
+                                                                ref.surah,ref.ayah,target,reveal)
+                                                        }
+                                                    } else if (word!=null) {
+                                                        after[originalPage]=Q7HSmartCover.toggleWord(leafStrokes.toList(),word)
+                                                    }
+                                                    if (!stillCurrent() || after.isEmpty()) return@withLock
+                                                    val before=after.keys.associateWith { strokesForPage(it).toList() }
+                                                    if (before==after) {
+                                                        if (!wholeAyah) notice="Аят скрыт целиком. Двойное касание откроет его."
+                                                        return@withLock
+                                                    }
+                                                    val undo=ArrayList(before.getValue(originalPage))
+                                                    inkUndoHistory.add(undo)
+                                                    if (inkUndoHistory.size>30) coverUndo.remove(inkUndoHistory.removeAt(0))
+                                                    inkRedoHistory.clear(); coverRedo.clear()
+                                                    if (after.size>1) coverUndo[undo]=CoverHistory(before,after)
+                                                    smartUndoBefore=null;smartUndoAfter=null;smartRedoBefore=null;smartRedoAfter=null
+                                                    after.forEach { (target,marks) ->
+                                                        val list=strokesForPage(target)
+                                                        if (inkEditing && target !in inkSessionSnapshots) inkSessionSnapshots[target]=before.getValue(target)
+                                                        list.clear();list.addAll(marks)
+                                                        learningDb.queueInkSave(target,marks)
+                                                    }
+                                                    inkCheckpoint=inkStrokes.toList()
+                                                }
+                                            }
+                                        }
+                                        }
+                                    val highlightTap: (InkPoint, String) -> Unit = { imagePoint, action ->
+                                        if (leafPage == page) {
+                                            // Capture BEFORE the asynchronous selection or removal begins.
+                                            // Triple taps can restore the prior highlighted state immediately.
+                                            paletteTripleBefore = null
+                                            optimisticDoubleMarks = Triple(
+                                                leafPage, SystemClock.uptimeMillis(),
+                                                listOf(leafPage-1, leafPage, leafPage+1)
+                                                    .filter { it in 1..604 }
+                                                    .associateWith { candidate ->
+                                                        strokesForPage(candidate).filter { it.tool == "smart_marker" }
+                                                    }
+                                            )
+                                        }
+                                        if(leafPage==page) scope.launch {
+                                            val requestEpoch=smartTapEpoch.incrementAndGet()
+                                            val originalPage=leafPage
+                                            val originalVariant=variant
+                                            val originalEnvironment=smartEnvironment
+                                            val tappedBitmap=bitmap ?: return@launch
+                                            val originalColor=if (inkEditing) inkColor else prefs.inkSmartDefaultColor
+                                            // Geometry resolves asynchronously; success gets a brief snackbar.
+                                            val selected=withContext(Dispatchers.Default) {
+                                                runCatching { Q7HSmartAyahV10.select(context.applicationContext,
+                                                    mushaf,originalVariant,tappedBitmap,originalPage,
+                                                    imagePoint.x,imagePoint.y,originalColor) }.getOrNull()
+                                            }
+                                            if (smartTapEpoch.get()!=requestEpoch ||
+                                                liveSmartEnvironment.value !== originalEnvironment ||
+                                                liveSmartPage.value!=originalPage ||
+                                                liveSmartVariant.value!=originalVariant) return@launch
+                                            if(selected==null) notice="Не удалось надёжно определить аят на этой странице"
+                                            else {
+                                                if (smartTapEpoch.get()!=requestEpoch ||
+                                                    liveSmartEnvironment.value !== originalEnvironment ||
+                                                liveSmartPage.value!=originalPage ||
+                                                    liveSmartVariant.value!=originalVariant) return@launch
+                                                // Reopening a previously colored verse must
+                                                // preserve its color, not reset it to grey.
+                                                val tag="smart:${selected.ref.surah}:${selected.ref.ayah}:$originalPage"
+                                                val savedColor=strokesForPage(originalPage)
+                                                    .firstOrNull { it.tool=="smart_marker" && it.text==tag }?.color
+                                                if(savedColor!=null && action in setOf("select","bookmark")) {
+                                                    readerAyah=null
+                                                    if(action=="bookmark") requestReaderBookmark(selected.ref.surah,selected.ref.ayah)
+                                                    else showBriefAyahFeedback("Уже выделен · ${selected.ref.surah}:${selected.ref.ayah}")
+                                                    return@launch
+                                                }
+                                                if(savedColor!=null) {
+                                                    val prefix="smart:${selected.ref.surah}:${selected.ref.ayah}:"
+                                                    val affected=listOf(originalPage-1,originalPage,originalPage+1)
+                                                        .filter { it in 1..604 && strokesForPage(it).any { mark ->
+                                                            mark.tool=="smart_marker" && mark.text=="$prefix$it"
+                                                        } }
+                                                    smartUndoBefore=affected.associateWith { strokesForPage(it).toList() }
+                                                    affected.forEach { targetPage ->
+                                                        val list=strokesForPage(targetPage)
+                                                        if(inkEditing && targetPage !in inkSessionSnapshots)
+                                                            inkSessionSnapshots[targetPage]=list.toList()
+                                                        if(inkEditing && targetPage==page) {
+                                                            inkUndoHistory.add(list.toList())
+                                                            if(inkUndoHistory.size>30) inkUndoHistory.removeAt(0)
+                                                            inkRedoHistory.clear()
+                                                        }
+                                                        list.removeAll { it.tool=="smart_marker" &&
+                                                            it.text=="$prefix$targetPage" }
+                                                        learningDb.queueInkSave(targetPage,list.toList())
+                                                    }
+                                                    smartUndoAfter=affected.associateWith { strokesForPage(it).toList() }
+                                                    smartRedoAfter=null;smartRedoBefore=null
+                                                    inkCheckpoint=inkStrokes.toList()
+                                                    readerAyah=null
+                                                    showBriefAyahFeedback("Снято · ${selected.ref.surah}:${selected.ref.ayah}")
+                                                    return@launch
+                                                }
+                                                val resolvedColor=savedColor?:originalColor
+                                                val markings=linkedMapOf(originalPage to selected.strokes.map {
+                                                    it.copy(color=resolvedColor)
+                                                })
+                                                for(other in listOf(originalPage-1,originalPage+1)) {
+                                                    if(other !in 1..604) continue
+                                                    val matches=withContext(Dispatchers.IO) {
+                                                        Q7HSmartAyahV10.includes(context.applicationContext,
+                                                            other,selected.ref)
+                                                    }
+                                                    if(!matches)continue
+                                                    val otherBitmap=withContext(Dispatchers.IO) {
+                                                        mushaf.load(other,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
+                                                    } ?: continue
+                                                    val result=withContext(Dispatchers.Default) {
+                                                        runCatching { Q7HSmartAyahV10.select(context.applicationContext,
+                                                            mushaf,originalVariant,otherBitmap,other,
+                                                            0f,0f,originalColor,selected.ref) }.getOrNull()
+                                                    }
+                                                    if(result!=null) markings[other]=result.strokes.map {
+                                                        it.copy(color=resolvedColor)
+                                                    }
+                                                }
+                                                if (smartTapEpoch.get()!=requestEpoch ||
+                                                    liveSmartEnvironment.value !== originalEnvironment ||
+                                                liveSmartPage.value!=originalPage ||
+                                                    liveSmartVariant.value!=originalVariant) return@launch
+                                                smartUndoBefore=markings.keys.associateWith {
+                                                    strokesForPage(it).toList()
+                                                }
+                                                markings.forEach { (targetPage,newMarks) ->
+                                                    val list=strokesForPage(targetPage)
+                                                    if(inkEditing && targetPage !in inkSessionSnapshots)
+                                                        inkSessionSnapshots[targetPage]=list.toList()
+                                                    if(inkEditing && targetPage==page) {
+                                                        inkUndoHistory.add(list.toList())
+                                                        if(inkUndoHistory.size>30)inkUndoHistory.removeAt(0)
+                                                        inkRedoHistory.clear()
+                                                    }
+                                                    // Re-highlighting the SAME ayah replaces its
+                                                    // previous smart marks instead of stacking copies.
+                                                    // Older manually created marks are untouched.
+                                                    val newIds = newMarks.map { it.text }
+                                                        .filter { it.startsWith("smart:") }.toSet()
+                                                    if (newIds.isNotEmpty())
+                                                        list.removeAll { it.tool == "smart_marker" &&
+                                                            it.text in newIds }
+                                                    list.addAll(newMarks)
+                                                    learningDb.queueInkSave(targetPage,list.toList())
+                                                }
+                                                smartUndoAfter=markings.keys.associateWith {
+                                                    strokesForPage(it).toList()
+                                                }
+                                                smartRedoAfter=null;smartRedoBefore=null
+                                                inkCheckpoint=inkStrokes.toList()
+                                                if (!inkEditing) {
+                                                    readerAyah=Q7HReaderSelectedAyah(selected.ref.surah,selected.ref.ayah,originalPage)
+                                                    readerEraser=false
+                                                    controlsVisible=false
+                                                }
+                                                showBriefAyahFeedback("Выделен · ${selected.ref.surah}:${selected.ref.ayah}")
+                                                if(!inkEditing && action in setOf("bookmark","toggle_bookmark"))
+                                                    requestReaderBookmark(selected.ref.surah,selected.ref.ayah)
+                                            }
+                                        }
+                                        }
+                                    val clearTap: (InkPoint) -> Unit = { imagePoint ->
+                                        if(leafPage==page) scope.launch {
+                                            val requestEpoch=smartTapEpoch.incrementAndGet()
+                                            val originalPage=leafPage
+                                            val originalVariant=variant
+                                            val originalEnvironment=smartEnvironment
+                                            val tappedBitmap=bitmap ?: return@launch
+                                            val selected=withContext(Dispatchers.Default) {
+                                                runCatching { Q7HSmartAyahV10.select(
+                                                    context.applicationContext,mushaf,
+                                                    originalVariant,tappedBitmap,originalPage,
+                                                    imagePoint.x,imagePoint.y,inkColor)
+                                                }.getOrNull()
+                                            }
+                                            if(selected==null) {
+                                                notice="Аят для удаления выделения не определён"
+                                                return@launch
+                                            }
+                                            val ref=selected.ref
+                                            val prefix="smart:${ref.surah}:${ref.ayah}:"
+                                            val affected=mutableMapOf<Int,List<InkStroke>>()
+                                            // Preserve cross-page verse support, but never
+                                            // touch the original Quran image or other ink tools.
+                                            for(targetPage in listOf(originalPage-1,originalPage,originalPage+1)) {
+                                                if(targetPage !in 1..604)continue
+                                                val list=strokesForPage(targetPage)
+                                                if(list.none { it.tool=="smart_marker" })continue
+                                                val exactTag="$prefix$targetPage"
+                                                val known=list.filter { it.tool=="smart_marker" && it.text==exactTag }
+                                                // Old Stage12 builds saved strokes without their
+                                                // text tags. Recover only geometrically matching
+                                                // smart rectangles; other annotations are safe.
+                                                val untagged=list.filter { it.tool=="smart_marker" && it.text.isBlank() }
+                                                val expected = if(untagged.isNotEmpty()) {
+                                                    if(targetPage==originalPage) selected.strokes
+                                                    else {
+                                                        val otherBitmap=mushaf.load(targetPage,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
+                                                        if(otherBitmap!=null) withContext(Dispatchers.Default) {
+                                                            runCatching { Q7HSmartAyahV10.select(
+                                                                context.applicationContext,mushaf,
+                                                                originalVariant,otherBitmap,targetPage,
+                                                                0f,0f,inkColor,ref)
+                                                            }.getOrNull()?.strokes
+                                                        } ?: emptyList() else emptyList()
+                                                    }
+                                                } else emptyList()
+                                                fun matchesOld(old:InkStroke):Boolean = expected.any { fresh ->
+                                                    if(old.points.size<2 || fresh.points.size<2) false
+                                                    else {
+                                                        val oa=old.points.first();val ob=old.points.last()
+                                                        val fa=fresh.points.first();val fb=fresh.points.last()
+                                                        val ol=minOf(oa.x,ob.x);val or=maxOf(oa.x,ob.x)
+                                                        val fl=minOf(fa.x,fb.x);val fr=maxOf(fa.x,fb.x)
+                                                        val intersection=(minOf(or,fr)-maxOf(ol,fl)).coerceAtLeast(0f)
+                                                        intersection >= (fr-fl)*.8f &&
+                                                            kotlin.math.abs(oa.y-fa.y)<.012f
+                                                    }
+                                                }
+                                                val oldMatches=untagged.filter(::matchesOld)
+                                                if(known.isNotEmpty() || oldMatches.isNotEmpty())
+                                                    affected[targetPage]=known+oldMatches
+                                            }
+                                            if(smartTapEpoch.get()!=requestEpoch ||
+                                                liveSmartEnvironment.value !== originalEnvironment ||
+                                                liveSmartPage.value!=originalPage ||
+                                                liveSmartVariant.value!=originalVariant) return@launch
+                                            if(affected.isEmpty()) {
+                                                notice="У этого аята нет сохранённого умного выделения"
+                                            } else {
+                                                smartUndoBefore=affected.keys.associateWith {
+                                                    strokesForPage(it).toList()
+                                                }
+                                                affected.forEach { (targetPage,entries) ->
+                                                    val list=strokesForPage(targetPage)
+                                                    if(inkEditing && targetPage !in inkSessionSnapshots)
+                                                        inkSessionSnapshots[targetPage]=list.toList()
+                                                    if(inkEditing && targetPage==page) {
+                                                        inkUndoHistory.add(list.toList())
+                                                        if(inkUndoHistory.size>30)inkUndoHistory.removeAt(0)
+                                                        inkRedoHistory.clear()
+                                                    }
+                                                    list.removeAll(entries.toSet())
+                                                    learningDb.queueInkSave(targetPage,list.toList())
+                                                }
+                                                smartUndoAfter=affected.keys.associateWith {
+                                                    strokesForPage(it).toList()
+                                                }
+                                                smartRedoAfter=null;smartRedoBefore=null
+                                                inkCheckpoint=inkStrokes.toList()
+                                                if(!inkEditing && readerAyah?.surah==ref.surah && readerAyah?.ayah==ref.ayah)
+                                                    readerAyah=null
+                                                showBriefAyahFeedback("Снято · ${ref.surah}:${ref.ayah}")
+                                            }
+                                        }
+                                        }
+                                    val playTap: (InkPoint) -> Unit = { imagePoint ->
+                                        if(leafPage==page) scope.launch {
+                                            val requestEpoch=smartTapEpoch.incrementAndGet()
+                                            val currentPage=leafPage
+                                            val selectedVariant=variant
+                                            val selectedEnvironment=smartEnvironment
+                                            val image=bitmap ?: return@launch
+                                            val match=withContext(Dispatchers.Default) {
+                                                runCatching { Q7HSmartAyahV10.select(
+                                                    context.applicationContext,mushaf,selectedVariant,
+                                                    image,currentPage,imagePoint.x,imagePoint.y,inkColor)
+                                                }.getOrNull()
+                                            }
+                                            if(match==null) {
+                                                notice="Не удалось определить аят для воспроизведения"
+                                                return@launch
+                                            }
+                                            if(smartTapEpoch.get()!=requestEpoch ||
+                                                liveSmartEnvironment.value !== selectedEnvironment ||
+                                                liveSmartPage.value!=currentPage ||
+                                                liveSmartVariant.value!=selectedVariant) return@launch
+                                            readerAyah=null
+                                            playReaderVerse(match.ref.surah,match.ref.ayah)
+                                        }
+                                        }
+                                    val paletteTap: (InkPoint) -> Unit = { imagePoint ->
+                                        // Consume the original state before launching asynchronous geometry work.
+                                        val originalTriple = paletteTripleBefore
+                                        paletteTripleBefore = null
+                                        if (leafPage == page) scope.launch {
+                                            val requestEpoch = smartTapEpoch.incrementAndGet()
+                                            val selectedPage = leafPage
+                                            val selectedVariant = variant
+                                            val image = bitmap ?: return@launch
+                                            val match = withContext(Dispatchers.Default) {
+                                                runCatching { Q7HSmartAyahV10.select(context.applicationContext,
+                                                    mushaf, selectedVariant, image, selectedPage,
+                                                    imagePoint.x, imagePoint.y, prefs.inkSmartDefaultColor)
+                                                }.getOrNull()
+                                            } ?: return@launch
+                                            if (smartTapEpoch.get() != requestEpoch || selectedPage != page ||
+                                                selectedVariant != variant) return@launch
+                                            val exists = (selectedPage-1..selectedPage+1)
+                                                .filter { it in 1..604 }.any { targetPage ->
+                                                    strokesForPage(targetPage).any { it.tool == "smart_marker" &&
+                                                        it.text == "smart:${match.ref.surah}:${match.ref.ayah}:$targetPage" }
+                                                }
+                                            // Determine the state from BEFORE the second tap, not from
+                                            // the intermediate on-screen state that may already be toggled.
+                                            val trustedTriple = originalTriple?.takeIf {
+                                                it.first == selectedPage &&
+                                                    SystemClock.uptimeMillis() - it.second <= 1500L
+                                            }
+                                            val wasHighlighted = trustedTriple?.third?.any { (candidate, before) ->
+                                                val tag = "smart:${match.ref.surah}:${match.ref.ayah}:$candidate"
+                                                before.any { it.tool == "smart_marker" && it.text == tag }
+                                            } == true
+                                            if (wasHighlighted) {
+                                                // Only restore THIS ayah if a speculative double removed it.
+                                                // Never wipe unrelated marks; never rebuild a newly made mark.
+                                                if (!exists) {
+                                                    trustedTriple!!.third.forEach { (candidate, before) ->
+                                                        val tag = "smart:${match.ref.surah}:${match.ref.ayah}:$candidate"
+                                                        val old = before.filter {
+                                                            it.tool == "smart_marker" && it.text == tag
+                                                        }
+                                                        if (old.isNotEmpty()) {
+                                                            val current = strokesForPage(candidate)
+                                                            current.removeAll { it.tool == "smart_marker" && it.text == tag }
+                                                            current.addAll(old)
+                                                            learningDb.queueInkSave(candidate, current.toList())
+                                                        }
+                                                    }
+                                                    smartUndoBefore = null; smartUndoAfter = null
+                                                    smartRedoBefore = null; smartRedoAfter = null
+                                                    inkCheckpoint = inkStrokes.toList()
+                                                    ayahFeedback = ""
+                                                }
+                                                readerAyah = Q7HReaderSelectedAyah(
+                                                    match.ref.surah, match.ref.ayah, selectedPage)
+                                            } else if (exists) {
+                                                // A NEW highlight was already applied by the instant double
+                                                // action. Keep it untouched: no blink and no duplicate write.
+                                                readerAyah = Q7HReaderSelectedAyah(
+                                                    match.ref.surah, match.ref.ayah, selectedPage)
+                                            } else {
+                                                // The second tap was still resolving geometry when the third
+                                                // arrived. Create the missing highlight exactly once.
+                                                val color = prefs.inkSmartDefaultColor
+                                                val markings = linkedMapOf(selectedPage to match.strokes.map {
+                                                    it.copy(color = color)
+                                                })
+                                                for (neighbor in listOf(selectedPage - 1, selectedPage + 1)) {
+                                                    if (neighbor !in 1..604) continue
+                                                    val included = withContext(Dispatchers.IO) {
+                                                        Q7HSmartAyahV10.includes(
+                                                            context.applicationContext, neighbor, match.ref)
+                                                    }
+                                                    if (!included) continue
+                                                    val neighborImage = withContext(Dispatchers.IO) {
+                                                        mushaf.load(neighbor, selectedVariant,
+                                                            mushafDecodeWidth, mushafDecodeHeight)
+                                                    } ?: continue
+                                                    val continuation = withContext(Dispatchers.Default) {
+                                                        runCatching {
+                                                            Q7HSmartAyahV10.select(
+                                                                context.applicationContext, mushaf,
+                                                                selectedVariant, neighborImage, neighbor,
+                                                                0f, 0f, color, match.ref)
+                                                        }.getOrNull()
+                                                    } ?: continue
+                                                    markings[neighbor] = continuation.strokes.map {
+                                                        it.copy(color = color)
+                                                    }
+                                                }
+                                                if (smartTapEpoch.get() != requestEpoch || selectedPage != page ||
+                                                    selectedVariant != variant) return@launch
+                                                smartUndoBefore = markings.keys.associateWith {
+                                                    strokesForPage(it).toList()
+                                                }
+                                                markings.forEach { (targetPage, newMarks) ->
+                                                    val marks = strokesForPage(targetPage)
+                                                    val newIds = newMarks.map { it.text }
+                                                        .filter { it.startsWith("smart:") }.toSet()
+                                                    if (newIds.isNotEmpty()) marks.removeAll {
+                                                        it.tool == "smart_marker" && it.text in newIds
+                                                    }
+                                                    marks.addAll(newMarks)
+                                                    learningDb.queueInkSave(targetPage, marks.toList())
+                                                }
+                                                smartUndoAfter = markings.keys.associateWith {
+                                                    strokesForPage(it).toList()
+                                                }
+                                                smartRedoBefore = null
+                                                smartRedoAfter = null
+                                                inkCheckpoint = inkStrokes.toList()
+                                                readerAyah = Q7HReaderSelectedAyah(
+                                                    match.ref.surah, match.ref.ayah, selectedPage)
+                                                readerEraser = false
+                                                controlsVisible = false
+                                                showBriefAyahFeedback(
+                                                    "Выделен · ${match.ref.surah}:${match.ref.ayah}")
+                                            }
+                                        }
+                                        }
+                                    fun dispatchReaderAction(action:String,imagePoint:InkPoint) {
+                                        if(leafPage!=liveSmartPage.value || variant!=liveSmartVariant.value || inkEditing) return
+                                        // Read-only actions also work on a clean page. Ink mutations reveal the saved ink layer.
+                                        if(action in setOf("toggle","toggle_bookmark","select","bookmark","palette","clear","cover_word","cover_ayah","tool:cover","tool:smart_marker","eraser","tool:eraser")) {
+                                            showInk=true;prefs.inkVisible=true
+                                        }
+                                        when(action) {
+                                            "off" -> Unit
+                                            "toggle", "toggle_bookmark", "select", "bookmark" -> highlightTap(imagePoint,action)
+                                            "palette" -> paletteTap(imagePoint)
+                                            "clear" -> clearTap(imagePoint)
+                                            "play" -> playTap(imagePoint)
+                                            "cover_word" -> coverTap(imagePoint,false)
+                                            "cover_ayah" -> coverTap(imagePoint,true)
+                                            "tool:cover" -> coverTap(imagePoint,false)
+                                            "tool:smart_marker" -> highlightTap(imagePoint,"select")
+                                            "eraser", "tool:eraser" -> {
+                                                readerEraser=true;readerAyah=null;notice="Ластик активирован"
+                                            }
+                                            "controls" -> {controlsLocked=false;controlsVisible=!controlsVisible}
+                                            "navigation" -> Q7HBottomNavSettings.enable(context,!Q7HBottomNavSettings.enabled)
+                                            "settings" -> {
+                                                readerAyah=null; readerSettingsStart="actions";switchSheet(SheetSection.SETTINGS)
+                                            }
+                                            "drawing", "tool:marker_single", "tool:marker_ruler_single", "tool:pen", "tool:pen_ruler", "tool:text", "tool:box" -> {
+                                                if(loadedInk[page]==true) {
+                                                    val chosen=action.removePrefix("tool:").takeIf { action.startsWith("tool:") }
+                                                    readerRequestedInkTool=chosen
+                                                    if(chosen!=null) {
+                                                        inkTool=chosen
+                                                        inkSize=when(chosen) {
+                                                            "marker_single", "marker_ruler_single" -> .04f
+                                                            "pen", "pen_ruler" -> .008f
+                                                            else -> .010f
+                                                        }
+                                                    }
+                                                    inkSessionBaseline=inkStrokes.toList()
+                                                    inkSessionSnapshots.clear();inkSessionSnapshots[page]=inkSessionBaseline
+                                                    smartUndoBefore=null;smartUndoAfter=null;smartRedoBefore=null;smartRedoAfter=null
+                                                    readerAyah=null;readerEraser=false
+                                                    inkEditing=true;showInk=true;prefs.inkVisible=true
+                                                }
+                                            }
+                                            "menu", "tafsir", "tafsir_play" -> scope.launch {
+                                                val requestEpoch=smartTapEpoch.incrementAndGet()
+                                                val image=bitmap ?: return@launch
+                                                val match=withContext(Dispatchers.Default) {
+                                                    runCatching { Q7HSmartAyahV10.select(context.applicationContext,mushaf,
+                                                        variant,image,leafPage,imagePoint.x,imagePoint.y,prefs.inkSmartDefaultColor) }.getOrNull()
+                                                }
+                                                if(smartTapEpoch.get()!=requestEpoch || liveSmartPage.value!=leafPage ||
+                                                    liveSmartVariant.value!=variant || liveSmartEnvironment.value!==smartEnvironment) return@launch
+                                                if(match==null) {notice="Не удалось надёжно определить аят";return@launch}
+                                                val ref=match.ref
+                                                if(action=="menu") {
+                                                    val highlighted=(leafPage-1..leafPage+1).filter { it in 1..604 }.any { target ->
+                                                        strokesForPage(target).any { it.tool=="smart_marker" && it.text=="smart:${ref.surah}:${ref.ayah}:$target" }
+                                                    }
+                                                    readerAyah=null
+                                                    readerActionMenu=Q7HReaderActionMenu(ref.surah,ref.ayah,highlighted) { next ->
+                                                        dispatchReaderAction(next,imagePoint)
+                                                    }
+                                                } else {
+                                                    // If Tafsir was hidden, keep that preference: explicit action can still open it.
+                                                    readerAyah=null;pendingTafsirAudio=null;pendingReaderAudio=null;readerAudioAyah=null
+                                                    goToAyah(ref.surah,ref.ayah) {
+                                                        Q7HAyahJumpBus.open(ref.surah,ref.ayah,SheetSection.TAFSIR,play=action=="tafsir_play")
+                                                        switchSheet(SheetSection.TAFSIR)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
                                     InkPageLayer(
                                         bitmap = bitmap!!,
-                                        strokes = if (showInk) leafStrokes else hiddenInkStrokes,
+                                        strokes = leafStrokes,
+                                        showSavedInk = showInk,
                                         transientHighlights = audibleHighlight,
                                         tool = inkTool,
                                         inkColor = inkColor,
@@ -1366,9 +1960,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                         coverColor = inkBackdrop,
                                         darkPage = dark,
                                         smartPrefs = prefs,
-                                        readerSmartGestures = showInk && !inkEditing && leafPage == page &&
-                                            (page-2..page+2).filter { it in 1..604 }.all { loadedInk[it] == true },
-                                        readerEraser = !inkEditing && readerEraser && leafPage == page && loadedInk[page] == true,
+                                        readerSmartGestures = readerGesturesReady,
+                                        readerEraser = showInk && !inkEditing && readerEraser && leafPage == page && loadedInk[page] == true,
                                         onSingleTap = {
                                             if(!inkEditing && leafPage==page) {
                                                 controlsLocked=false
@@ -1396,259 +1989,10 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                                 }
                                             }
                                         },
-                                        onSmartTap = { imagePoint ->
-                                            if (leafPage == page) {
-                                                // Capture BEFORE the asynchronous selection or removal begins.
-                                                // Triple taps can restore the prior highlighted state immediately.
-                                                paletteTripleBefore = null
-                                                optimisticDoubleMarks = Triple(
-                                                    leafPage, SystemClock.uptimeMillis(),
-                                                    listOf(leafPage-1, leafPage, leafPage+1)
-                                                        .filter { it in 1..604 }
-                                                        .associateWith { candidate ->
-                                                            strokesForPage(candidate).filter { it.tool == "smart_marker" }
-                                                        }
-                                                )
-                                            }
-                                            if(leafPage==page) scope.launch {
-                                                val requestEpoch=smartTapEpoch.incrementAndGet()
-                                                val originalPage=leafPage
-                                                val originalVariant=variant
-                                                val originalEnvironment=smartEnvironment
-                                                val tappedBitmap=bitmap ?: return@launch
-                                                val originalColor=if (inkEditing) inkColor else prefs.inkSmartDefaultColor
-                                                // Geometry resolves asynchronously; success gets a brief snackbar.
-                                                val selected=withContext(Dispatchers.Default) {
-                                                    runCatching { Q7HSmartAyahV10.select(context.applicationContext,
-                                                        mushaf,originalVariant,tappedBitmap,originalPage,
-                                                        imagePoint.x,imagePoint.y,originalColor) }.getOrNull()
-                                                }
-                                                if (smartTapEpoch.get()!=requestEpoch ||
-                                                    liveSmartEnvironment.value !== originalEnvironment ||
-                                                    liveSmartPage.value!=originalPage ||
-                                                    liveSmartVariant.value!=originalVariant) return@launch
-                                                if(selected==null) notice="Не удалось надёжно определить аят на этой странице"
-                                                else {
-                                                    if (smartTapEpoch.get()!=requestEpoch ||
-                                                        liveSmartEnvironment.value !== originalEnvironment ||
-                                                    liveSmartPage.value!=originalPage ||
-                                                        liveSmartVariant.value!=originalVariant) return@launch
-                                                    // Reopening a previously colored verse must
-                                                    // preserve its color, not reset it to grey.
-                                                    val tag="smart:${selected.ref.surah}:${selected.ref.ayah}:$originalPage"
-                                                    val savedColor=strokesForPage(originalPage)
-                                                        .firstOrNull { it.tool=="smart_marker" && it.text==tag }?.color
-                                                    if(savedColor!=null) {
-                                                        val prefix="smart:${selected.ref.surah}:${selected.ref.ayah}:"
-                                                        val affected=listOf(originalPage-1,originalPage,originalPage+1)
-                                                            .filter { it in 1..604 && strokesForPage(it).any { mark ->
-                                                                mark.tool=="smart_marker" && mark.text=="$prefix$it"
-                                                            } }
-                                                        smartUndoBefore=affected.associateWith { strokesForPage(it).toList() }
-                                                        affected.forEach { targetPage ->
-                                                            val list=strokesForPage(targetPage)
-                                                            if(inkEditing && targetPage !in inkSessionSnapshots)
-                                                                inkSessionSnapshots[targetPage]=list.toList()
-                                                            if(inkEditing && targetPage==page) {
-                                                                inkUndoHistory.add(list.toList())
-                                                                if(inkUndoHistory.size>30) inkUndoHistory.removeAt(0)
-                                                                inkRedoHistory.clear()
-                                                            }
-                                                            list.removeAll { it.tool=="smart_marker" &&
-                                                                it.text=="$prefix$targetPage" }
-                                                            learningDb.queueInkSave(targetPage,list.toList())
-                                                        }
-                                                        smartUndoAfter=affected.associateWith { strokesForPage(it).toList() }
-                                                        smartRedoAfter=null;smartRedoBefore=null
-                                                        inkCheckpoint=inkStrokes.toList()
-                                                        readerAyah=null
-                                                        showBriefAyahFeedback("Снято · ${selected.ref.surah}:${selected.ref.ayah}")
-                                                        return@launch
-                                                    }
-                                                    val resolvedColor=savedColor?:originalColor
-                                                    val markings=linkedMapOf(originalPage to selected.strokes.map {
-                                                        it.copy(color=resolvedColor)
-                                                    })
-                                                    for(other in listOf(originalPage-1,originalPage+1)) {
-                                                        if(other !in 1..604) continue
-                                                        val matches=withContext(Dispatchers.IO) {
-                                                            Q7HSmartAyahV10.includes(context.applicationContext,
-                                                                other,selected.ref)
-                                                        }
-                                                        if(!matches)continue
-                                                        val otherBitmap=withContext(Dispatchers.IO) {
-                                                            mushaf.load(other,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
-                                                        } ?: continue
-                                                        val result=withContext(Dispatchers.Default) {
-                                                            runCatching { Q7HSmartAyahV10.select(context.applicationContext,
-                                                                mushaf,originalVariant,otherBitmap,other,
-                                                                0f,0f,originalColor,selected.ref) }.getOrNull()
-                                                        }
-                                                        if(result!=null) markings[other]=result.strokes.map {
-                                                            it.copy(color=resolvedColor)
-                                                        }
-                                                    }
-                                                    if (smartTapEpoch.get()!=requestEpoch ||
-                                                        liveSmartEnvironment.value !== originalEnvironment ||
-                                                    liveSmartPage.value!=originalPage ||
-                                                        liveSmartVariant.value!=originalVariant) return@launch
-                                                    smartUndoBefore=markings.keys.associateWith {
-                                                        strokesForPage(it).toList()
-                                                    }
-                                                    markings.forEach { (targetPage,newMarks) ->
-                                                        val list=strokesForPage(targetPage)
-                                                        if(inkEditing && targetPage !in inkSessionSnapshots)
-                                                            inkSessionSnapshots[targetPage]=list.toList()
-                                                        if(inkEditing && targetPage==page) {
-                                                            inkUndoHistory.add(list.toList())
-                                                            if(inkUndoHistory.size>30)inkUndoHistory.removeAt(0)
-                                                            inkRedoHistory.clear()
-                                                        }
-                                                        // Re-highlighting the SAME ayah replaces its
-                                                        // previous smart marks instead of stacking copies.
-                                                        // Older manually created marks are untouched.
-                                                        val newIds = newMarks.map { it.text }
-                                                            .filter { it.startsWith("smart:") }.toSet()
-                                                        if (newIds.isNotEmpty())
-                                                            list.removeAll { it.tool == "smart_marker" &&
-                                                                it.text in newIds }
-                                                        list.addAll(newMarks)
-                                                        learningDb.queueInkSave(targetPage,list.toList())
-                                                    }
-                                                    smartUndoAfter=markings.keys.associateWith {
-                                                        strokesForPage(it).toList()
-                                                    }
-                                                    smartRedoAfter=null;smartRedoBefore=null
-                                                    inkCheckpoint=inkStrokes.toList()
-                                                    if (!inkEditing) {
-                                                        readerAyah=Q7HReaderSelectedAyah(selected.ref.surah,selected.ref.ayah,originalPage)
-                                                        readerEraser=false
-                                                        controlsVisible=false
-                                                    }
-                                                    showBriefAyahFeedback("Выделен · ${selected.ref.surah}:${selected.ref.ayah}")
-                                                }
-                                            }
-                                        },
-                                        onSmartClear = { imagePoint ->
-                                            if(leafPage==page) scope.launch {
-                                                val requestEpoch=smartTapEpoch.incrementAndGet()
-                                                val originalPage=leafPage
-                                                val originalVariant=variant
-                                                val originalEnvironment=smartEnvironment
-                                                val tappedBitmap=bitmap ?: return@launch
-                                                val selected=withContext(Dispatchers.Default) {
-                                                    runCatching { Q7HSmartAyahV10.select(
-                                                        context.applicationContext,mushaf,
-                                                        originalVariant,tappedBitmap,originalPage,
-                                                        imagePoint.x,imagePoint.y,inkColor)
-                                                    }.getOrNull()
-                                                }
-                                                if(selected==null) {
-                                                    notice="Аят для удаления выделения не определён"
-                                                    return@launch
-                                                }
-                                                val ref=selected.ref
-                                                val prefix="smart:${ref.surah}:${ref.ayah}:"
-                                                val affected=mutableMapOf<Int,List<InkStroke>>()
-                                                // Preserve cross-page verse support, but never
-                                                // touch the original Quran image or other ink tools.
-                                                for(targetPage in listOf(originalPage-1,originalPage,originalPage+1)) {
-                                                    if(targetPage !in 1..604)continue
-                                                    val list=strokesForPage(targetPage)
-                                                    if(list.none { it.tool=="smart_marker" })continue
-                                                    val exactTag="$prefix$targetPage"
-                                                    val known=list.filter { it.tool=="smart_marker" && it.text==exactTag }
-                                                    // Old Stage12 builds saved strokes without their
-                                                    // text tags. Recover only geometrically matching
-                                                    // smart rectangles; other annotations are safe.
-                                                    val untagged=list.filter { it.tool=="smart_marker" && it.text.isBlank() }
-                                                    val expected = if(untagged.isNotEmpty()) {
-                                                        if(targetPage==originalPage) selected.strokes
-                                                        else {
-                                                            val otherBitmap=mushaf.load(targetPage,originalVariant,mushafDecodeWidth,mushafDecodeHeight)
-                                                            if(otherBitmap!=null) withContext(Dispatchers.Default) {
-                                                                runCatching { Q7HSmartAyahV10.select(
-                                                                    context.applicationContext,mushaf,
-                                                                    originalVariant,otherBitmap,targetPage,
-                                                                    0f,0f,inkColor,ref)
-                                                                }.getOrNull()?.strokes
-                                                            } ?: emptyList() else emptyList()
-                                                        }
-                                                    } else emptyList()
-                                                    fun matchesOld(old:InkStroke):Boolean = expected.any { fresh ->
-                                                        if(old.points.size<2 || fresh.points.size<2) false
-                                                        else {
-                                                            val oa=old.points.first();val ob=old.points.last()
-                                                            val fa=fresh.points.first();val fb=fresh.points.last()
-                                                            val ol=minOf(oa.x,ob.x);val or=maxOf(oa.x,ob.x)
-                                                            val fl=minOf(fa.x,fb.x);val fr=maxOf(fa.x,fb.x)
-                                                            val intersection=(minOf(or,fr)-maxOf(ol,fl)).coerceAtLeast(0f)
-                                                            intersection >= (fr-fl)*.8f &&
-                                                                kotlin.math.abs(oa.y-fa.y)<.012f
-                                                        }
-                                                    }
-                                                    val oldMatches=untagged.filter(::matchesOld)
-                                                    if(known.isNotEmpty() || oldMatches.isNotEmpty())
-                                                        affected[targetPage]=known+oldMatches
-                                                }
-                                                if(smartTapEpoch.get()!=requestEpoch ||
-                                                    liveSmartEnvironment.value !== originalEnvironment ||
-                                                    liveSmartPage.value!=originalPage ||
-                                                    liveSmartVariant.value!=originalVariant) return@launch
-                                                if(affected.isEmpty()) {
-                                                    notice="У этого аята нет сохранённого умного выделения"
-                                                } else {
-                                                    smartUndoBefore=affected.keys.associateWith {
-                                                        strokesForPage(it).toList()
-                                                    }
-                                                    affected.forEach { (targetPage,entries) ->
-                                                        val list=strokesForPage(targetPage)
-                                                        if(inkEditing && targetPage !in inkSessionSnapshots)
-                                                            inkSessionSnapshots[targetPage]=list.toList()
-                                                        if(inkEditing && targetPage==page) {
-                                                            inkUndoHistory.add(list.toList())
-                                                            if(inkUndoHistory.size>30)inkUndoHistory.removeAt(0)
-                                                            inkRedoHistory.clear()
-                                                        }
-                                                        list.removeAll(entries.toSet())
-                                                        learningDb.queueInkSave(targetPage,list.toList())
-                                                    }
-                                                    smartUndoAfter=affected.keys.associateWith {
-                                                        strokesForPage(it).toList()
-                                                    }
-                                                    smartRedoAfter=null;smartRedoBefore=null
-                                                    inkCheckpoint=inkStrokes.toList()
-                                                    if(!inkEditing && readerAyah?.surah==ref.surah && readerAyah?.ayah==ref.ayah)
-                                                        readerAyah=null
-                                                    showBriefAyahFeedback("Снято · ${ref.surah}:${ref.ayah}")
-                                                }
-                                            }
-                                        },
-                                        onSmartPlay = { imagePoint ->
-                                            if(leafPage==page) scope.launch {
-                                                val requestEpoch=smartTapEpoch.incrementAndGet()
-                                                val currentPage=leafPage
-                                                val selectedVariant=variant
-                                                val selectedEnvironment=smartEnvironment
-                                                val image=bitmap ?: return@launch
-                                                val match=withContext(Dispatchers.Default) {
-                                                    runCatching { Q7HSmartAyahV10.select(
-                                                        context.applicationContext,mushaf,selectedVariant,
-                                                        image,currentPage,imagePoint.x,imagePoint.y,inkColor)
-                                                    }.getOrNull()
-                                                }
-                                                if(match==null) {
-                                                    notice="Не удалось определить аят для воспроизведения"
-                                                    return@launch
-                                                }
-                                                if(smartTapEpoch.get()!=requestEpoch ||
-                                                    liveSmartEnvironment.value !== selectedEnvironment ||
-                                                    liveSmartPage.value!=currentPage ||
-                                                    liveSmartVariant.value!=selectedVariant) return@launch
-                                                readerAyah=null
-                                                playReaderVerse(match.ref.surah,match.ref.ayah)
-                                            }
-                                        },
+                                        onCoverTap = coverTap,
+                                        onSmartTap = { point -> highlightTap(point,"toggle") },
+                                        onSmartClear = clearTap,
+                                        onSmartPlay = playTap,
                                         onDoubleSuperseded = { action ->
                                             if (leafPage == page) {
                                                 // Invalidate any still-running asynchronous smart-marker selection.
@@ -1686,147 +2030,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                                 }
                                             }
                                         },
-                                        onSmartPalette = { imagePoint ->
-                                            // Consume the original state before launching asynchronous geometry work.
-                                            val originalTriple = paletteTripleBefore
-                                            paletteTripleBefore = null
-                                            if (leafPage == page) scope.launch {
-                                                val requestEpoch = smartTapEpoch.incrementAndGet()
-                                                val selectedPage = leafPage
-                                                val selectedVariant = variant
-                                                val image = bitmap ?: return@launch
-                                                val match = withContext(Dispatchers.Default) {
-                                                    runCatching { Q7HSmartAyahV10.select(context.applicationContext,
-                                                        mushaf, selectedVariant, image, selectedPage,
-                                                        imagePoint.x, imagePoint.y, prefs.inkSmartDefaultColor)
-                                                    }.getOrNull()
-                                                } ?: return@launch
-                                                if (smartTapEpoch.get() != requestEpoch || selectedPage != page ||
-                                                    selectedVariant != variant) return@launch
-                                                val exists = (selectedPage-1..selectedPage+1)
-                                                    .filter { it in 1..604 }.any { targetPage ->
-                                                        strokesForPage(targetPage).any { it.tool == "smart_marker" &&
-                                                            it.text == "smart:${match.ref.surah}:${match.ref.ayah}:$targetPage" }
-                                                    }
-                                                // Determine the state from BEFORE the second tap, not from
-                                                // the intermediate on-screen state that may already be toggled.
-                                                val trustedTriple = originalTriple?.takeIf {
-                                                    it.first == selectedPage &&
-                                                        SystemClock.uptimeMillis() - it.second <= 1500L
-                                                }
-                                                val wasHighlighted = trustedTriple?.third?.any { (candidate, before) ->
-                                                    val tag = "smart:${match.ref.surah}:${match.ref.ayah}:$candidate"
-                                                    before.any { it.tool == "smart_marker" && it.text == tag }
-                                                } == true
-                                                if (wasHighlighted) {
-                                                    // Only restore THIS ayah if a speculative double removed it.
-                                                    // Never wipe unrelated marks; never rebuild a newly made mark.
-                                                    if (!exists) {
-                                                        trustedTriple!!.third.forEach { (candidate, before) ->
-                                                            val tag = "smart:${match.ref.surah}:${match.ref.ayah}:$candidate"
-                                                            val old = before.filter {
-                                                                it.tool == "smart_marker" && it.text == tag
-                                                            }
-                                                            if (old.isNotEmpty()) {
-                                                                val current = strokesForPage(candidate)
-                                                                current.removeAll { it.tool == "smart_marker" && it.text == tag }
-                                                                current.addAll(old)
-                                                                learningDb.queueInkSave(candidate, current.toList())
-                                                            }
-                                                        }
-                                                        smartUndoBefore = null; smartUndoAfter = null
-                                                        smartRedoBefore = null; smartRedoAfter = null
-                                                        inkCheckpoint = inkStrokes.toList()
-                                                        ayahFeedback = ""
-                                                    }
-                                                    readerAyah = Q7HReaderSelectedAyah(
-                                                        match.ref.surah, match.ref.ayah, selectedPage)
-                                                } else if (exists) {
-                                                    // A NEW highlight was already applied by the instant double
-                                                    // action. Keep it untouched: no blink and no duplicate write.
-                                                    readerAyah = Q7HReaderSelectedAyah(
-                                                        match.ref.surah, match.ref.ayah, selectedPage)
-                                                } else {
-                                                    // The second tap was still resolving geometry when the third
-                                                    // arrived. Create the missing highlight exactly once.
-                                                    val color = prefs.inkSmartDefaultColor
-                                                    val markings = linkedMapOf(selectedPage to match.strokes.map {
-                                                        it.copy(color = color)
-                                                    })
-                                                    for (neighbor in listOf(selectedPage - 1, selectedPage + 1)) {
-                                                        if (neighbor !in 1..604) continue
-                                                        val included = withContext(Dispatchers.IO) {
-                                                            Q7HSmartAyahV10.includes(
-                                                                context.applicationContext, neighbor, match.ref)
-                                                        }
-                                                        if (!included) continue
-                                                        val neighborImage = withContext(Dispatchers.IO) {
-                                                            mushaf.load(neighbor, selectedVariant,
-                                                                mushafDecodeWidth, mushafDecodeHeight)
-                                                        } ?: continue
-                                                        val continuation = withContext(Dispatchers.Default) {
-                                                            runCatching {
-                                                                Q7HSmartAyahV10.select(
-                                                                    context.applicationContext, mushaf,
-                                                                    selectedVariant, neighborImage, neighbor,
-                                                                    0f, 0f, color, match.ref)
-                                                            }.getOrNull()
-                                                        } ?: continue
-                                                        markings[neighbor] = continuation.strokes.map {
-                                                            it.copy(color = color)
-                                                        }
-                                                    }
-                                                    if (smartTapEpoch.get() != requestEpoch || selectedPage != page ||
-                                                        selectedVariant != variant) return@launch
-                                                    smartUndoBefore = markings.keys.associateWith {
-                                                        strokesForPage(it).toList()
-                                                    }
-                                                    markings.forEach { (targetPage, newMarks) ->
-                                                        val marks = strokesForPage(targetPage)
-                                                        val newIds = newMarks.map { it.text }
-                                                            .filter { it.startsWith("smart:") }.toSet()
-                                                        if (newIds.isNotEmpty()) marks.removeAll {
-                                                            it.tool == "smart_marker" && it.text in newIds
-                                                        }
-                                                        marks.addAll(newMarks)
-                                                        learningDb.queueInkSave(targetPage, marks.toList())
-                                                    }
-                                                    smartUndoAfter = markings.keys.associateWith {
-                                                        strokesForPage(it).toList()
-                                                    }
-                                                    smartRedoBefore = null
-                                                    smartRedoAfter = null
-                                                    inkCheckpoint = inkStrokes.toList()
-                                                    readerAyah = Q7HReaderSelectedAyah(
-                                                        match.ref.surah, match.ref.ayah, selectedPage)
-                                                    readerEraser = false
-                                                    controlsVisible = false
-                                                    showBriefAyahFeedback(
-                                                        "Выделен · ${match.ref.surah}:${match.ref.ayah}")
-                                                }
-                                            }
-                                        },
-                                        onTimedGesture = {
-                                            if(leafPage==page) when(prefs.readerTimedGestureAction) {
-                                                "eraser" -> {
-                                                    if(inkEditing) inkTool="eraser"
-                                                    else {readerEraser=true;readerAyah=null}
-                                                    notice="Ластик активирован"
-                                                }
-                                                "drawing" -> {
-                                                    if(!inkEditing) {
-                                                        inkSessionBaseline=inkStrokes.toList()
-                                                        inkSessionSnapshots.clear()
-                                                        inkSessionSnapshots[page]=inkSessionBaseline
-                                                        inkEditing=true;showInk=true;prefs.inkVisible=true
-                                                    }
-                                                }
-                                                "controls" -> {controlsLocked=false;controlsVisible=!controlsVisible}
-                                                "navigation" -> {
-                                                    Q7HBottomNavSettings.enable(context,!Q7HBottomNavSettings.enabled)
-                                                }
-                                            }
-                                        },
+                                        onSmartPalette = paletteTap,
+                                        onReaderAction = ::dispatchReaderAction,
                                         onChanged = {
                                             if (leafPage == page) {
                                                 val next = leafStrokes.toList()
@@ -1834,7 +2039,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                                     inkUndoHistory.add(inkCheckpoint)
                                                     if (inkUndoHistory.size > 30) inkUndoHistory.removeAt(0)
                                                     inkCheckpoint = next
-                                                    inkRedoHistory.clear()
+                                                    inkRedoHistory.clear();coverRedo.clear()
                                                     learningDb.queueInkSave(leafPage, next)
                                                 }
                                             }
@@ -2009,7 +2214,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                         InkToolbar(tool=inkTool,onTool={chosen ->
                             inkTool=chosen
                             inkSize=when(chosen) {
-                                "marker","marker_ruler","marker_single",
+                                "marker_single",
                                 "marker_ruler_single","smart_marker" -> .04f
                                 "cover" -> .10f
                                 "pen","pen_ruler" -> .008f
@@ -2073,6 +2278,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 .coerceAtLeast(150.dp)
                         else 440.dp,
                         onUndo = {
+                            coverEpoch.incrementAndGet()
                             val before=smartUndoBefore
                             val after=smartUndoAfter
                             if(before!=null && after?.get(page)==inkStrokes.toList()) {
@@ -2087,14 +2293,23 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 smartRedoAfter=after
                                 smartUndoBefore=null;smartUndoAfter=null
                             } else if (inkUndoHistory.isNotEmpty()) {
-                                inkRedoHistory.add(inkStrokes.toList())
+                                val redoSnapshot=ArrayList(inkStrokes)
+                                inkRedoHistory.add(redoSnapshot)
                                 val prior = inkUndoHistory.removeAt(inkUndoHistory.lastIndex)
+                                coverUndo.remove(prior)?.let { history ->
+                                    history.before.filterKeys { it!=page }.forEach { (target,marks) ->
+                                        val list=strokesForPage(target)
+                                        list.clear();list.addAll(marks);learningDb.queueInkSave(target,marks)
+                                    }
+                                    coverRedo[redoSnapshot]=history
+                                }
                                 inkStrokes.clear(); inkStrokes.addAll(prior)
                                 inkCheckpoint = prior
                                 learningDb.queueInkSave(page, prior)
                             }
                         },
                         onRedo = {
+                            coverEpoch.incrementAndGet()
                             val redo=smartRedoAfter
                             if(redo!=null && smartRedoBefore!=null && redo.keys.all { key ->
                                 strokesForPage(key).toList()==smartRedoBefore?.get(key)
@@ -2109,13 +2324,21 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                                 inkCheckpoint=inkStrokes.toList()
                                 smartUndoAfter=redo;smartRedoAfter=null;smartRedoBefore=null
                             } else if (inkRedoHistory.isNotEmpty()) {
-                                inkUndoHistory.add(inkStrokes.toList())
+                                val undoSnapshot=ArrayList(inkStrokes)
+                                inkUndoHistory.add(undoSnapshot)
                                 val redo = inkRedoHistory.removeAt(inkRedoHistory.lastIndex)
+                                coverRedo.remove(redo)?.let { history ->
+                                    history.after.filterKeys { it!=page }.forEach { (target,marks) ->
+                                        val list=strokesForPage(target)
+                                        list.clear();list.addAll(marks);learningDb.queueInkSave(target,marks)
+                                    }
+                                    coverUndo[undoSnapshot]=history
+                                }
                                 inkStrokes.clear(); inkStrokes.addAll(redo)
                                 inkCheckpoint = redo
                                 learningDb.queueInkSave(page, redo)
                             }
-                        }, onClear = { clearInkDialog = true })
+                        }, onClear = { coverEpoch.incrementAndGet(); clearInkDialog = true })
                     }
                 }
 
@@ -2126,8 +2349,8 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                 ) {
                     val actionSlot: @Composable (String) -> Unit = { key ->
                         when(key) {
-                            "panel" -> IconButton(onClick = { switchSheet(SheetSection.TAFSIR) }) {
-                                Icon(Icons.Default.KeyboardArrowUp,"Открыть Тафсир")
+                            "panel" -> IconButton(onClick = { switchSheet(sheetVisibility.openingSection(preferredSheet)) }) {
+                                Icon(Icons.Default.KeyboardArrowUp,"Открыть панель")
                             }
                             "contents" -> IconButton(onClick = {
                                 // Opening navigation must not replace the last user-selected section.
@@ -2305,6 +2528,13 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                 clearInkDialog = false
             }) { Text("Очистить") } },
             dismissButton = { TextButton(onClick = { clearInkDialog = false }) { Text("Отмена") } })
+        readerActionMenu?.let { menu -> Q7HReaderActionPopup(menu,onDismiss={readerActionMenu=null}) }
+        readerBookmarkRef?.let { ref ->
+            key(ref) {
+                Q7HAyahCategoryPopup(ref.first,ref.second,readerBookmarkOpen,
+                    onDismiss={readerBookmarkOpen=false},database=learningDb,addOnly=true)
+            }
+        }
         if (sheet != null) ModalBottomSheet(
             // Always pinned: the reader must never accidentally dismiss a
             // long tafsir or the audio catalog with a vertical swipe/tap.
@@ -2334,9 +2564,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                         ) {
                             visibleSections.forEachIndexed { index, (target, title) ->
                                     SegmentedButton(selected = sheet == target, onClick = {
-                                        preferredSheet = target
-                                        prefs.lastSheetSection = target.name
-                                        sheet = target
+                                        switchSheet(target)
                                     }, shape = SegmentedButtonDefaults.itemShape(index, visibleSections.size)) {
                                         Text(title, maxLines = 1, fontSize = 12.sp)
                                     }
@@ -2421,6 +2649,7 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                         onReciter = ::selectAyahReciter,
                         endMode = ayahMode, onEndMode = ::selectAyahMode,
                         onPlayVerse = ::playVerse,
+                        onPlayJumpVerse = ::ensureTafsirVersePlaying,
                         onNoteAyah = { s, a ->
                             noteEditor = learningNotes.firstOrNull {
                                 it.scope == NoteScope.AYAH && it.surah == s && it.firstAyah == a
@@ -2532,6 +2761,10 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                         onPrevious = { goToPage(page - 1) },
                         onNext = { goToPage(page + 1) }
                     )
+                    SheetSection.TAJWEED -> Column(Modifier.fillMaxSize()
+                        .verticalScroll(rememberScrollState()).padding(16.dp)) {
+                        Q7HTajweedColorLegend()
+                    }
                     SheetSection.SETTINGS -> SettingsPanel(
                         prefs = prefs,
                         mode = themeMode, setMode = { changeAppearance(nextMode = it) },
@@ -2551,13 +2784,21 @@ private fun Quran7HoursScreenReady(activity: MainActivity, startup: Q7HReaderSta
                             }
                         },
                         reciters = reciters,
-                        mushaf = mushaf
+                        mushaf = mushaf,
+                        initialCategory = readerSettingsStart
                     )
                     null -> Unit
                 }
                 }
+                if (!bottomNavigation && Q7HReaderOptions.bottomClose &&
+                    (sheet==SheetSection.TAJWEED || sheet==SheetSection.SETTINGS)) {
+                    Box(Modifier.fillMaxWidth(),contentAlignment=Alignment.CenterEnd) {
+                        IconButton(onClick={sheet=null}) { Icon(Icons.Default.KeyboardArrowDown,"Закрыть панель") }
+                    }
+                }
                 if (bottomNavigation) Q7HBottomSheetDock(
                     section = sheet ?: SheetSection.AUDIO,
+                    options = visibleSections.map { it.first },
                     onSection = ::switchSheet,
                     onClose = { bottomRangeSerial = 0; sheet = null },
                     page = page,

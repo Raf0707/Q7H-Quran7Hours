@@ -87,7 +87,13 @@ internal object Q7HAyahGeometryMapper {
         if (!frame.validFor(model)) return emptyList()
         val output = ArrayList<Rect>(verse.segments.size)
         for (seg in verse.segments) {
-            val b = seg.bounds
+            output += rectangle(model, seg.bounds, frame) ?: return emptyList()
+        }
+        return output
+    }
+
+    fun rectangle(model: Q7HCompactModelV1, b: Q7HCompactModelV1.Bounds, frame: Frame): Rect? {
+        if (!frame.validFor(model)) return null
             val x0 = (b.left + frame.offsetX) * frame.decodedWidth / frame.sourceWidth - frame.cropLeft
             val x1 = (b.right + frame.offsetX) * frame.decodedWidth / frame.sourceWidth - frame.cropLeft
             val y0 = (b.top + frame.offsetY) * frame.decodedHeight / frame.sourceHeight - frame.cropTop
@@ -96,10 +102,8 @@ internal object Q7HAyahGeometryMapper {
             val right = min(frame.visibleWidth.toFloat(), x1)
             val top = max(0f, y0)
             val bottom = min(frame.visibleHeight.toFloat(), y1)
-            if (right - left < 2f || bottom - top < 3f) return emptyList()
-            output += Rect(left / frame.visibleWidth, top / frame.visibleHeight,
+            if (right - left < 2f || bottom - top < 3f) return null
+            return Rect(left / frame.visibleWidth, top / frame.visibleHeight,
                 right / frame.visibleWidth, bottom / frame.visibleHeight)
-        }
-        return output
     }
 }

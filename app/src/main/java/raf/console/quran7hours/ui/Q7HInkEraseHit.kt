@@ -21,7 +21,7 @@ internal fun q7hInkEraseHit(
     if(!imageAspectRatio.isFinite() || imageAspectRatio<=0f || stroke.points.isEmpty()) return false
     val imageHeightInWidthUnits = 1f / imageAspectRatio
     val margin = if(tap) .012f else .008f
-    if(stroke.tool=="smart_marker" && stroke.points.size>=2) {
+    if((stroke.tool=="smart_marker" || stroke.tool==Q7HSmartCover.TOOL) && stroke.points.size>=2) {
         val first=stroke.points.first();val last=stroke.points.last()
         val left=min(first.x,last.x);val right=max(first.x,last.x)
         val halfHeight=stroke.width.coerceAtLeast(0f)/2f
@@ -54,4 +54,12 @@ internal fun q7hInkEraseHit(
     val pts=stroke.points
     if(pts.size==1) return dist2(pts[0],pts[0])<=radius*radius
     return (0 until pts.lastIndex).any { j -> dist2(pts[j],pts[j+1])<=radius*radius }
+}
+
+/** All line segments of one semantic mask on this page are a single mark. */
+internal fun q7hEraseInkAt(strokes: MutableList<InkStroke>, index: Int) {
+    val hit=strokes.getOrNull(index) ?: return
+    if (hit.tool==Q7HSmartCover.TOOL && hit.text.isNotBlank())
+        strokes.removeAll { it.tool==Q7HSmartCover.TOOL && it.text==hit.text }
+    else strokes.removeAt(index)
 }

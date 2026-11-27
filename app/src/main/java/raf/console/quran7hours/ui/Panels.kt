@@ -2,7 +2,6 @@ package raf.console.quran7hours.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -353,6 +352,7 @@ internal fun TafsirPanel(
     endMode: AyahEndMode,
     onEndMode: (AyahEndMode) -> Unit,
     onPlayVerse: (Int, Int) -> Unit,
+    onPlayJumpVerse: (Int, Int) -> Unit = onPlayVerse,
     onNoteAyah: (Int, Int) -> Unit,
     onQuoteAyah: (Int, Int, String) -> Unit,
     database: LearningDatabase,
@@ -485,6 +485,10 @@ internal fun TafsirPanel(
                 }
                 if (hit) {
                     listState.scrollToItem(index,0)
+                    if(jump.play) {
+                        miniPlayerVisible=true
+                        onPlayJumpVerse(jump.surah,jump.ayah)
+                    }
                     Q7HAyahJumpBus.finish(jump)
                 }
             }
@@ -1103,7 +1107,8 @@ fun SettingsPanel(
     keepAwake: Boolean, setKeepAwake: (Boolean) -> Unit,
     separateHafiz: Boolean, setSeparateHafiz: (Boolean) -> Unit,
     reciters: List<Reciter>,
-    mushaf: MushafStore
+    mushaf: MushafStore,
+    initialCategory: String? = null
 ) {
     val scroll = rememberScrollState(initial = prefs.panelViewport("settings").second)
     PersistSettingsViewport(scroll, prefs)
@@ -1128,7 +1133,8 @@ fun SettingsPanel(
                 }
             }
         }
-    var settingsCategory by rememberSaveable { mutableStateOf<String?>(null) }
+    var settingsCategory by rememberSaveable { mutableStateOf(initialCategory) }
+    LaunchedEffect(initialCategory) { if(initialCategory!=null) settingsCategory=initialCategory }
     BackHandler(settingsCategory != null) { settingsCategory = null }
     LaunchedEffect(settingsCategory) { scroll.scrollTo(0) }
     Column(Modifier.fillMaxSize().then(clearOnOutsideTap)
@@ -1145,7 +1151,7 @@ fun SettingsPanel(
                 shape=RoundedCornerShape(15.dp),tonalElevation=2.dp) {
                 Row(Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=13.dp),
                     verticalAlignment=Alignment.CenterVertically) {
-                    Text("Цвета таджвида",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
+                    Text("Таджвид",modifier=Modifier.weight(1f),style=MaterialTheme.typography.titleMedium)
                     Icon(Icons.Default.ChevronRight,"Открыть раздел")
                 }
             }
@@ -1211,7 +1217,7 @@ fun SettingsPanel(
                     Icon(Icons.Default.ArrowBack,"Назад к разделам")
                 }
                 Text(when(settingsCategory) {
-                    "legend" -> "Цвета таджвида"
+                    "legend" -> "Таджвид"
                     "ink" -> "Графические заметки"
                     "appearance" -> "Оформление и Мусхаф"
                     "audio" -> "Аудиоплееры"
@@ -1225,12 +1231,7 @@ fun SettingsPanel(
             HorizontalDivider()
             when(settingsCategory) {
                 "legend" -> {
-        // Q7H_TAJWEED_LEGEND: permanent, read-only QPC V4 reference before theme.
-        Q7HTajweedColorLegend(
-            dark = mode == "dark" || (mode == "system" && isSystemInDarkTheme())
-        )
-        HorizontalDivider()
-
+                    Q7HTajweedSectionSettings()
                 }
                 "ink" -> {
         Q7HInkSettingsSection(prefs)
@@ -1387,6 +1388,8 @@ fun SettingsPanel(
 
                 }
                 "actions" -> {
+        Q7HReaderGestureSettings(prefs)
+        HorizontalDivider()
         Q7HQuickActionSettings()
 
                 }
@@ -1421,9 +1424,9 @@ private val q7hTajweedLegendRules = listOf(
 )
 
 @Composable
-private fun Q7HTajweedColorLegend(dark: Boolean) {
+internal fun Q7HTajweedColorLegend() {
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text("Неизменяемые настройки", style = MaterialTheme.typography.headlineSmall)
+        Text("Таджвид", style = MaterialTheme.typography.headlineSmall)
         Text("Цвета таджвида · QPC V4", style = MaterialTheme.typography.titleMedium)
         Text(
             "Памятка по цветам оригинального таджвида. Эти цвета встроены в шрифт " +

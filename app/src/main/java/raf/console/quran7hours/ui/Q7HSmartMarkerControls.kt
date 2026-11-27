@@ -50,37 +50,7 @@ internal fun Q7HSmartMarkerSettings(prefs: UserPreferences) {
             Slider(value=width,onValueChange={width=it;prefs.inkSmartBorderWidth=it},valueRange=.4f..6f)
         }
         HorizontalDivider()
-        Text("Выделение и воспроизведение аятов", style = MaterialTheme.typography.titleMedium)
-        Text("Одинарное касание показывает или скрывает панель навигации. " +
-            "Двойное касание выполняется сразу после второго отпускания пальца. " +
-            "Если быстро коснуться третий раз, приложение переключится на тройное действие. " +
-            "На уже выделенном аяте палитра откроется без удаления выделения.",
-            style = MaterialTheme.typography.bodySmall)
-        val gestureActions = listOf("toggle" to "Выделить / снять", "play" to "Воспроизвести", "palette" to "Палитра аята")
-        listOf("Двойное касание", "Тройное касание", "Долгое нажатие").forEachIndexed { index, title ->
-            Text(title, style=MaterialTheme.typography.labelLarge)
-            val selected = when(index) {
-                0 -> prefs.readerDoubleAction
-                1 -> prefs.readerTripleAction
-                else -> prefs.readerLongAction
-            }
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                gestureActions.forEach { (key, label) ->
-                    FilterChip(selected=selected==key, onClick={
-                        when(index) {
-                            0 -> prefs.readerDoubleAction=key
-                            1 -> prefs.readerTripleAction=key
-                            else -> prefs.readerLongAction=key
-                        }
-                    },label={Text(label)})
-                }
-            }
-        }
-        Text("Для двойного касания ожидания третьего больше нет: оно выполняется сразу. " +
-            "Быстрое третье касание заменяет действие двойного. Долгое удержание — отдельный жест.",
-            style=MaterialTheme.typography.bodySmall,
-            color=MaterialTheme.colorScheme.onSurfaceVariant)
+        Q7HReaderGestureSettings(prefs)
         HorizontalDivider()
         Q7HSmartDefaultColorPicker(prefs)
         HorizontalDivider()
@@ -104,46 +74,6 @@ internal fun Q7HSmartMarkerSettings(prefs: UserPreferences) {
             style=MaterialTheme.typography.bodySmall,
             color=MaterialTheme.colorScheme.onSurfaceVariant)
         HorizontalDivider()
-        Text("Дополнительные жесты с таймером",style=MaterialTheme.typography.titleMedium)
-        Text("Необязательное действие после продолжительного удержания пальца. " +
-            "Отключено по умолчанию. Основные двойное и долгое нажатия не меняет.",
-            style=MaterialTheme.typography.bodySmall)
-        val timed=prefs.readerTimedGestureAction
-        val choices=listOf(
-            "off" to "Выключено", "eraser" to "Ластик", "drawing" to "Графическая панель",
-            "controls" to "Основные кнопки", "navigation" to "Сменить навигацию"
-        )
-        Column(verticalArrangement=Arrangement.spacedBy(3.dp)) {
-            choices.chunked(2).forEach { group ->
-                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(4.dp)) {
-                    group.forEach { (key,label) ->
-                        FilterChip(selected=timed==key,onClick={prefs.readerTimedGestureAction=key},
-                            label={Text(label,maxLines=2)},modifier=Modifier.weight(1f))
-                    }
-                    if(group.size==1) Spacer(Modifier.weight(1f))
-                }
-            }
-        }
-        if(timed!="off") {
-            val seconds=prefs.readerTimedGestureMs/1000f
-            Text("Дополнительное удержание: ${"%.1f".format(seconds)} с",
-                style=MaterialTheme.typography.labelMedium)
-            Slider(value=seconds.coerceIn(1.5f,10f),
-                onValueChange={prefs.readerTimedGestureMs=(it*1000f).toLong()},
-                valueRange=1.5f..10f,steps=16)
-            Text("Отсчёт начинается после системного долгого нажатия. " +
-                "Для режима смены навигации переключаются обычная и нижняя панели.",
-                style=MaterialTheme.typography.bodySmall)
-            Text("Положение индикатора",style=MaterialTheme.typography.labelMedium)
-            Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement=Arrangement.spacedBy(6.dp)) {
-                listOf("left" to "Слева", "right" to "Справа", "top" to "Сверху")
-                    .forEach { (id,label) ->
-                        FilterChip(selected=prefs.inkSmartCountdownSide==id,
-                            onClick={prefs.inkSmartCountdownSide=id},label={Text(label)})
-                    }
-            }
-        }
 
     }
 }

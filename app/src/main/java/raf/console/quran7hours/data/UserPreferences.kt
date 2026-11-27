@@ -154,8 +154,8 @@ class UserPreferences(context: Context) {
         // no schema change or destructive migration is needed.
         val SMART_GESTURES = setOf("single", "double", "long", "timed", "off")
         val INK_TOOLS = listOf(
-            "marker", "marker_ruler", "marker_single", "marker_ruler_single",
-            "smart_marker", "pen_ruler", "pen", "cover", "text", "box", "eraser"
+            "marker_single", "marker_ruler_single",
+            "smart_marker", "pen_ruler", "pen", "cover", "text", "box"
         )
     }
     /** The default color for new smart ayah highlights, independent of playback. */
@@ -177,8 +177,13 @@ class UserPreferences(context: Context) {
             .takeIf { it.isFinite() }?.coerceIn(0f, 1f) ?: .76f
         set(value) { p.edit().putFloat("reader_palette_y_v17", value.coerceIn(0f, 1f)).apply() }
     var inkDefaultTool: String
-        get() = p.getString("ink_default_tool_v2", "marker")?.takeIf { it in INK_TOOLS } ?: "marker"
-        set(value) { if (value in INK_TOOLS) p.edit().putString("ink_default_tool_v2",value).apply() }
+        get() = when(val saved=p.getString("ink_default_tool_v2", "marker_single")) {
+            "marker" -> "marker_single"
+            "marker_ruler" -> "marker_ruler_single"
+            in INK_TOOLS, "eraser" -> saved ?: "marker_single"
+            else -> "marker_single"
+        }
+        set(value) { if (value in INK_TOOLS || value=="eraser") p.edit().putString("ink_default_tool_v2",value).apply() }
     var inkToolOrder: List<String>
         get() {
             val saved=p.getString("ink_tool_order_v2", "")?.split(',') ?: emptyList()
@@ -232,37 +237,32 @@ class UserPreferences(context: Context) {
         get() = p.getBoolean("ink_hold_eraser_v9", false)
         set(value) { p.edit().putBoolean("ink_hold_eraser_v9",value).apply(); touchSmartSettings() }
 
-    /** Tap bindings in q7h_compose.xml. The first two retain the legacy swap choice
-     * until explicitly changed, so imports of older backup ZIPs behave identically. */
-    private val readerActions = setOf("toggle", "play", "palette")
+    /** Reader gesture bindings. The long-press v18 key deliberately defaults to the new menu. */
+    var readerAutoBookmark: Boolean
+        get() = p.getBoolean("reader_auto_bookmark_v18", false)
+        set(value) { p.edit().putBoolean("reader_auto_bookmark_v18",value).apply(); touchSmartSettings() }
     var readerDoubleAction: String
-        get() = p.getString("reader_double_action_v15", null)
-            ?.takeIf { it in readerActions } ?: if (readerSwapAyahGestures) "play" else "toggle"
-        set(value) { if (value in readerActions) {
+        get() = Q7HReaderGesturePolicy.valid(p.getString("reader_double_action_v15",null), if(readerSwapAyahGestures) "play" else "toggle")
+        set(value) { if (value in Q7HReaderGesturePolicy.actions) {
             p.edit().putString("reader_double_action_v15",value).apply(); touchSmartSettings()
         } }
     var readerTripleAction: String
-        get() = p.getString("reader_triple_action_v15", "palette")
-            ?.takeIf { it in readerActions } ?: "palette"
-        set(value) { if (value in readerActions) {
+        get() = Q7HReaderGesturePolicy.valid(p.getString("reader_triple_action_v15",null), "palette")
+        set(value) { if (value in Q7HReaderGesturePolicy.actions) {
             p.edit().putString("reader_triple_action_v15",value).apply(); touchSmartSettings()
         } }
     var readerLongAction: String
-        get() = p.getString("reader_long_action_v15",null)
-            ?.takeIf { it in readerActions } ?: if (readerSwapAyahGestures) "toggle" else "play"
-        set(value) { if (value in readerActions) {
-            p.edit().putString("reader_long_action_v15",value).apply(); touchSmartSettings()
+        get() = Q7HReaderGesturePolicy.valid(p.getString("reader_long_action_v18",null), "menu")
+        set(value) { if (value in Q7HReaderGesturePolicy.actions) {
+            p.edit().putString("reader_long_action_v18",value).apply(); touchSmartSettings()
         } }
-    /** Reader gestures have exactly two assignable actions. Single tap is NEVER reassigned. */
     var readerSwapAyahGestures: Boolean
         get() = p.getBoolean("reader_swap_ayah_gestures_v10", false)
         set(value) { p.edit().putBoolean("reader_swap_ayah_gestures_v10", value).apply(); touchSmartSettings() }
-    /** Advanced timed gesture is disabled by default and independent of the two main actions. */
     var readerTimedGestureAction: String
-        get() = p.getString("reader_timed_gesture_action_v10", "off")
-            ?.takeIf { it in setOf("off", "eraser", "drawing", "controls", "navigation") } ?: "off"
-        set(value) { if(value in setOf("off", "eraser", "drawing", "controls", "navigation")) {
-            p.edit().putString("reader_timed_gesture_action_v10", value).apply(); touchSmartSettings()
+        get() = Q7HReaderGesturePolicy.valid(p.getString("reader_timed_gesture_action_v10",null), "off")
+        set(value) { if (value in Q7HReaderGesturePolicy.actions) {
+            p.edit().putString("reader_timed_gesture_action_v10",value).apply(); touchSmartSettings()
         } }
     var readerTimedGestureMs: Long
         get() = p.getLong("reader_timed_gesture_ms_v10", 2500L).coerceIn(1500L, 10000L)

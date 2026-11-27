@@ -27,13 +27,24 @@ import raf.console.quran7hours.data.UserPreferences
 
 internal object Q7HInkToolLabels {
     val names = mapOf(
-        "marker" to "Маркер", "marker_ruler" to "Маркер с линейкой",
         "marker_single" to "Однослойный маркер",
         "marker_ruler_single" to "Однослойный маркер с линейкой",
         "pen_ruler" to "Карандаш с линейкой", "smart_marker" to "Умный выделитель аята", "pen" to "Карандаш",
         "cover" to "Скрыть аят", "text" to "Текст",
         "box" to "Рамка", "eraser" to "Ластик"
     )
+    val descriptions = mapOf(
+        "marker_single" to "Выделяет текст полупрозрачным цветом без затемнения при повторном проходе тем же цветом.",
+        "marker_ruler_single" to "Рисует строго горизонтальное выделение без затемнения при повторном проходе тем же цветом.",
+        "smart_marker" to "Выделяет целый аят по его границам с помощью настроенных жестов.",
+        "pen_ruler" to "Рисует строго горизонтальную линию.",
+        "pen" to "Рисует свободную линию выбранного цвета.",
+        "cover" to "Одно касание скрывает слово, двойное — весь аят. Повторный такой же жест открывает текст. Границы определяются автоматически; толщина и цвет не нужны.",
+        "text" to "Добавляет текстовую заметку в выбранном месте страницы.",
+        "box" to "Обводит выбранную область прямоугольной рамкой.",
+        "eraser" to "Стирает пользовательские пометки, не затрагивая оригинал Мусхафа."
+    )
+    fun hint(id:String):String = "${names[id] ?: id}: ${descriptions[id].orEmpty()}"
 }
 
 /** The same Room palette drives the drawing toolbar and the editable settings list. */
@@ -137,20 +148,21 @@ internal fun Q7HInkSettingsSection(prefs: UserPreferences) {
     // Both highlighters are explicitly promoted as the most useful choices.
     Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-        UserPreferences.INK_TOOLS.forEach { id ->
+        (UserPreferences.INK_TOOLS + "eraser").forEach { id ->
                 FilterChip(selected = defaultTool == id, onClick = {
                     defaultTool = id; prefs.inkDefaultTool = id
                 }, label = { Text(Q7HInkToolLabels.names[id].orEmpty(), fontSize = 12.sp) },
-                    leadingIcon = { if (id in listOf("marker","marker_ruler"))
+                    leadingIcon = { if (id in listOf("marker_single","marker_ruler_single"))
                         Icon(Icons.Default.Star, null, Modifier.size(14.dp)) })
             }
     }
-    Text("Рекомендуются маркер, маркер с линейкой и их однослойные варианты. " +
+    Text("Доступны два однослойных маркера: обычный и с линейкой. " +
         "Однослойные варианты не затемняют отмеченное место при повторном проходе " +
         "одним цветом. Инструмент с линейкой удерживает горизонтальный угол 0°.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant)
     Text("Порядок инструментов", style = MaterialTheme.typography.labelLarge)
+    Text("Ластик закреплён в верхнем ряду; умный выделитель находится в отдельном ряду.",style=MaterialTheme.typography.bodySmall)
     toolOrder.forEachIndexed { index, id ->
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("${index + 1}. ${Q7HInkToolLabels.names[id].orEmpty()}", Modifier.weight(1f))
@@ -171,7 +183,7 @@ internal fun Q7HInkSettingsSection(prefs: UserPreferences) {
     }) { Text("Восстановить порядок инструментов") }
     HorizontalDivider()
     Text("Сворачивание панели рисования", style = MaterialTheme.typography.titleMedium)
-    Text("Первый ряд (отмена, повтор, удаление, сохранение и сворачивание) виден всегда, даже при минимальном сворачивании.",
+    Text("Первый ряд (отмена, повтор, сохранение, ластик, удаление и сворачивание) виден всегда, даже при минимальном сворачивании.",
         style = MaterialTheme.typography.bodySmall)
     Q7HInkCollapseCheckbox("Толщина маркера", prefs.inkCollapsedSlider) { prefs.inkCollapsedSlider = it }
     Q7HInkCollapseCheckbox("Инструменты", prefs.inkCollapsedTools) { prefs.inkCollapsedTools = it }
